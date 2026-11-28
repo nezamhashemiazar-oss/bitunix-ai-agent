@@ -17,7 +17,7 @@ KNOWN = {
     "LLM_API_KEY": "LLM key", "LLM_BASE_URL": "custom OpenAI-compatible URL", "LLM_TEMPERATURE": "0-1",
     "LLM_MAX_TOOL_ROUNDS": "max tool steps per message", "LLM_MAX_CONCURRENCY": "LLM requests at once (default 1)",
     "LLM_RETRIES": "retries on HTTP 429/5xx (default 3)", "AUTO_GUARD": "true/false: code-side breakeven + trailing (default true)",
-    "AUTO_GUARD_BE_ROI": "ROI % for breakeven (default 15)", "AUTO_GUARD_TRAIL_ROI": "ROI % to start trailing (default 20)",
+    "AUTO_GUARD_BE_ROI": "ROI % for breakeven (default 15)", "AUTO_GUARD_BE_OFFSET_ROI": "breakeven stop this ROI % above entry (default 5)", "AUTO_GUARD_TRAIL_ROI": "ROI % to start trailing (default 20)",
     "AUTO_GUARD_TRAIL_CALLBACK_ROI": "trailing callback in ROI % (default 10; price distance = this / leverage)", "AGENT_NAME": "agent name",
     "CONFIRM_TRADES": "always | never | above", "CONFIRM_ABOVE_NOTIONAL": "USDT threshold for 'above'",
     "RISK_MAX_LEVERAGE": "max leverage", "RISK_MAX_POSITION_NOTIONAL": "0 = off", "RISK_MAX_RISK_PER_TRADE_PCT": "0 = off",

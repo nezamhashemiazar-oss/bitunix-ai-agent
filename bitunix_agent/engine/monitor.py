@@ -123,6 +123,7 @@ class Monitor:
 
     async def _guard_tick(self):
         be_roi = _env_float("AUTO_GUARD_BE_ROI", 15.0)
+        be_off_roi = _env_float("AUTO_GUARD_BE_OFFSET_ROI", 5.0)  # stop placed this ROI % above entry (covers fees), / leverage = price %
         trail_roi = _env_float("AUTO_GUARD_TRAIL_ROI", 20.0)
         cb_roi = _env_float("AUTO_GUARD_TRAIL_CALLBACK_ROI", 10.0)  # callback in ROI %, converted to price % per position leverage
         positions = await self.engine.positions()
@@ -138,7 +139,7 @@ class Monitor:
                 continue
             done = self._guard_done.setdefault(pid, set())
             if roi >= be_roi and "be" not in done:
-                res = await self.engine.move_stop_to_breakeven(sym, position_id=pid)
+                res = await self.engine.move_stop_to_breakeven(sym, position_id=pid, offset_pct=be_off_roi / position_leverage(p))
                 if res.get("ok"):
                     done.add("be")
                     if not res.get("unchanged"):
