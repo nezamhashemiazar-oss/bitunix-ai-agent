@@ -64,7 +64,7 @@ async def test_breakeven_never_loosens():
     called = {}
 
     async def find_position(symbol, side=None, position_id=None): return pos
-    async def current_stop(symbol, pid): return Decimal("0.03909")
+    async def current_stop(symbol, pid, long=None): return Decimal("0.03909")
     async def set_tpsl(**kw): called.update(kw); return {"ok": True}
 
     eng.find_position, eng.current_stop, eng.set_tpsl = find_position, current_stop, set_tpsl

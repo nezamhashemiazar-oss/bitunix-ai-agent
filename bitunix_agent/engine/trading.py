@@ -389,11 +389,17 @@ class TradingEngine:
         res = await self.rest.place_tpsl_order(**args)
         return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res}
 
-    async def current_stop(self, symbol: str, position_id: str) -> Decimal | None:
-        """The stop-loss price currently protecting the whole position (position TP/SL), or None."""
+    async def current_stop(self, symbol: str, position_id: str, long: bool | None = None) -> Decimal | None:
+        """The tightest stop-loss on this position, or None. Counts every pending TP/SL order with an SL price,
+        including ones with a quantity (partial TP/SL set in the app), so a stop the user set is never missed.
+        With long given: the highest stop for a long, the lowest for a short."""
         orders = await self.rest.get_pending_tpsl_orders(symbol=normalize_symbol(symbol), positionId=position_id) or []
-        stops = [D(o["slPrice"]) for o in orders if o.get("slPrice") not in (None, "", "0") and not o.get("slQty")]
-        return stops[0] if stops else None
+        stops = [D(o["slPrice"]) for o in orders if o.get("slPrice") not in (None, "", "0", 0)]
+        if not stops:
+            return None
+        if long is None:
+            return stops[0]
+        return max(stops) if long else min(stops)
 
     async def move_stop_to_breakeven(self, symbol: str, side: str | None = None, offset_pct: float = 0.05,
                                      position_id: str | None = None) -> dict:
@@ -406,7 +412,7 @@ class TradingEngine:
         sl = entry + off if long else entry - off
         # Never loosen: if the current stop is already at/above breakeven (long) or at/below it (short), keep it.
         try:
-            cur = await self.current_stop(symbol, pos["positionId"])
+            cur = await self.current_stop(symbol, pos["positionId"], long)
         except Exception:
             cur = None
         if cur is not None and ((long and cur >= sl) or (not long and cur <= sl)):

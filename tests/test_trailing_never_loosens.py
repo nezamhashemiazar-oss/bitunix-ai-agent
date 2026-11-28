@@ -15,7 +15,7 @@ class FakeEngine:
     async def mark_price(self, symbol):
         return self.mark
 
-    async def current_stop(self, symbol, position_id):
+    async def current_stop(self, symbol, position_id, long=None):
         return None if self.sl is None else D(str(self.sl))
 
     async def set_tpsl(self, **kw):

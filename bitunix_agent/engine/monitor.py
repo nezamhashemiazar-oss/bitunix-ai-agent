@@ -94,7 +94,7 @@ class Monitor:
                         sl = best * (1 - cb) if long else best * (1 + cb)
                         # A trailing stop only ever TIGHTENS. Never move an existing stop (e.g. breakeven) backwards.
                         try:
-                            cur = await self.engine.current_stop(t["symbol"], t["position_id"])
+                            cur = await self.engine.current_stop(t["symbol"], t["position_id"], long)
                         except Exception:
                             log.warning("trailing: could not read current SL for %s, skipping this tick", t["position_id"])
                             continue
@@ -124,7 +124,7 @@ class Monitor:
     async def _guard_tick(self):
         be_roi = _env_float("AUTO_GUARD_BE_ROI", 15.0)
         trail_roi = _env_float("AUTO_GUARD_TRAIL_ROI", 20.0)
-        cb = _env_float("AUTO_GUARD_TRAIL_CALLBACK", 1.0)
+        cb_roi = _env_float("AUTO_GUARD_TRAIL_CALLBACK_ROI", 10.0)  # callback in ROI %, converted to price % per position leverage
         positions = await self.engine.positions()
         open_ids = {str(p.get("positionId")) for p in positions}
         for pid in list(self._guard_done):
@@ -147,8 +147,10 @@ class Monitor:
                 if pid not in trailing_ids:
                     from .trading import pos_direction
                     chat = next((c["chat_id"] for c in self.db.chats()), "")
+                    lev = position_leverage(p)
+                    cb = cb_roi / lev
                     self.db.set_trailing(pid, chat, sym, pos_direction(p), cb, None)
-                    await self._broadcast(f"📈 {sym}: ROI {roi:.1f}% → trailing stop on ({cb}% callback).")
+                    await self._broadcast(f"📈 {sym}: ROI {roi:.1f}% → trailing stop on ({cb_roi:g}% ROI callback = {cb:.3f}% price at {lev:g}x).")
                 done.add("trail")
 
     # ---------------------------------------------------------------- scheduled agent prompts
@@ -226,6 +228,24 @@ def _env_float(name: str, default: float) -> float:
 def _env_bool(name: str, default: bool) -> bool:
     v = os.getenv(name)
     return default if v is None or v.strip() == "" else v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def position_leverage(p: dict) -> float:
+    """Leverage of a position: its leverage field, else notional / margin, else 1."""
+    for v in (p.get("leverage"),):
+        try:
+            if v and float(v) > 0:
+                return float(v)
+        except (TypeError, ValueError):
+            pass
+    try:
+        m = float(p.get("margin") or 0)
+        n = abs(float(p.get("entryValue") or 0))
+        if m > 0 and n > 0:
+            return n / m
+    except (TypeError, ValueError):
+        pass
+    return 1.0
 
 
 def position_roi(p: dict) -> float | None:
