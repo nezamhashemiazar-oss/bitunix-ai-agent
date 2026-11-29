@@ -46,6 +46,8 @@ class LLM:
         self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider != "anthropic"
         self.model = "" if self.auto else (model or PROVIDERS[provider]["model"])
         self._bad_until: dict[str, float] = {}
+        self._probing = False
+        self._pick_lock: asyncio.Lock | None = None
         self.temperature = temperature
         base_url = (base_url or PROVIDERS[provider]["base_url"] or "").rstrip("/")
         if not base_url:
@@ -76,6 +78,10 @@ class LLM:
             retries = max(0, int(float(os.getenv("LLM_RETRIES", "3"))))
         except ValueError:
             retries = 3
+        if self._probing:
+            retries = 0          # auto-model probe: a failing model is skipped at once, never waited on
+        elif self.auto:
+            retries = min(retries, 1)  # auto mode: one short retry, then switch to another model
         for attempt in range(retries + 1):
             async with self._semaphore():
                 async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
@@ -86,7 +92,7 @@ class LLM:
             if not retryable or attempt == retries or "insufficient_quota" in r.text:
                 raise RuntimeError(f"LLM HTTP {r.status_code}: {r.text[:500]}")
             try:
-                wait = min(60.0, float(r.headers.get("retry-after", "")))
+                wait = min(10.0 if self.auto else 60.0, float(r.headers.get("retry-after", "")))
             except ValueError:
                 wait = 5.0 * (2 ** attempt)
             log.warning("LLM HTTP %s, retry %d/%d in %.0fs", r.status_code, attempt + 1, retries, wait)
@@ -144,12 +150,15 @@ class LLM:
         last = ""
         for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
             try:
+                self._probing = True
                 await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
                                                           tools=probe_tool, max_tokens=5)
+                self._probing = False
                 self.model = mid
                 log.info("LLM auto model -> %s", mid)
                 return mid
             except Exception as e:  # noqa: BLE001
+                self._probing = False
                 last = str(e)[:200]
                 self._mark_bad(mid)
                 log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
@@ -160,12 +169,17 @@ class LLM:
             return await self._openai_once(system, messages, tools)
         for _ in range(5):
             if not self.model:
-                await self.pick_model()
+                if self._pick_lock is None:
+                    self._pick_lock = asyncio.Lock()
+                async with self._pick_lock:   # parallel tasks wait for one pick instead of each probing
+                    if not self.model:
+                        await self.pick_model()
             try:
                 return await self._openai_once(system, messages, tools)
             except RuntimeError as e:
                 low = str(e).lower()
-                if not any(x in low for x in _MODEL_ERRS) and "http 404" not in low and "http 402" not in low:
+                if not any(x in low for x in _MODEL_ERRS) and not any(
+                        f"http {c}" in low for c in ("401", "402", "403", "404", "429", "500", "502", "503", "504", "530")):
                     raise
                 log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
                 self._mark_bad(self.model)

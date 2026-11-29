@@ -96,3 +96,25 @@ def test_parse_extra_data_and_sse():
            'data: [DONE]\n')
     m = _parse_body(sse)["choices"][0]["message"]
     assert m["content"] == "hello" and m["tool_calls"][0]["function"]["name"] == "ping"
+
+
+def test_probe_never_waits_on_5xx(monkeypatch):
+    import time
+    calls = []
+
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "dead"}, {"id": "good"}]})
+        import json
+        m = json.loads(req.content)["model"]
+        calls.append(m)
+        if m == "good":
+            return _ok(m)
+        return httpx.Response(503, headers={"retry-after": "60"}, json={"error": {"message": "upstream 404"}})
+    _patch(monkeypatch, h)
+    monkeypatch.setenv("LLM_RETRIES", "3")
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    t = time.time()
+    asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "good" and time.time() - t < 3
+    assert calls.count("dead") == 1 and calls.count("auto") == 1
