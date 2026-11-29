@@ -1,0 +1,73 @@
+import asyncio
+
+import httpx
+
+from bitunix_agent.agent import llm as llm_mod
+from bitunix_agent.agent.llm import LLM
+
+
+def _patch(monkeypatch, handler):
+    real = httpx.AsyncClient
+
+    class C(real):
+        def __init__(self, *a, **k):
+            k.pop("trust_env", None)
+            super().__init__(*a, transport=httpx.MockTransport(handler), **k)
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", C)
+    monkeypatch.setenv("LLM_RETRIES", "0")
+
+
+def _ok(model):
+    return httpx.Response(200, json={"choices": [{"message": {"content": f"hi from {model}"}}]})
+
+
+def test_auto_picks_first_working_model(monkeypatch):
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "text-embedding-3"}, {"id": "dead"}, {"id": "good"}, {"id": "other"}]})
+        import json
+        m = json.loads(req.content)["model"]
+        return _ok(m) if m in ("good", "other") else httpx.Response(404, json={"error": {"code": "model_not_found"}})
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "AutoSetModelByKey", "https://x.test/v1")
+    assert l.auto and l.model == ""
+    r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "good" and "good" in r["content"]
+
+
+def test_auto_switches_when_model_runs_out(monkeypatch):
+    state = {"good_dead": False}
+
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "good"}, {"id": "other"}]})
+        import json
+        m = json.loads(req.content)["model"]
+        if m == "good" and state["good_dead"]:
+            return httpx.Response(402, json={"error": {"code": "free_tier_quota_exceeded"}})
+        return _ok(m)
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "good"
+    state["good_dead"] = True
+    r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "other" and "other" in r["content"]
+
+
+def test_prefer_order(monkeypatch):
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "a"}, {"id": "b-flash"}]})
+        import json
+        return _ok(json.loads(req.content)["model"])
+    _patch(monkeypatch, h)
+    monkeypatch.setenv("LLM_MODEL_PREFER", "flash")
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "b-flash"
+
+
+def test_fixed_model_unchanged():
+    l = LLM("custom", "k", "agnes-3.0-flash", "https://x.test/v1")
+    assert not l.auto and l.model == "agnes-3.0-flash"

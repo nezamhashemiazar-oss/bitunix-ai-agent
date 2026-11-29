@@ -26,13 +26,25 @@ PROVIDERS = {
 }
 
 
+AUTO_NAMES = {"auto", "autosetmodelbykey", "auto_set_model_by_key", "auto-set-model-by-key"}
+_SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "image", "moderation",
+         "guard", "rerank", "orpheus", "safeguard", "ocr", "video")
+# errors that mean "this model can't serve us" (gone, not allowed, out of quota): try the next one
+_MODEL_ERRS = ("model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
+               "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
+
+
 class LLM:
     def __init__(self, provider: str, api_key: str, model: str = "", base_url: str | None = None, temperature: float = 0.2):
         provider = provider.lower()
         if provider not in PROVIDERS:
             raise ValueError(f"LLM_PROVIDER must be one of {list(PROVIDERS)}")
         self.provider = provider
-        self.model = model or PROVIDERS[provider]["model"]
+        # LLM_MODEL=auto (or AutoSetModelByKey): read the endpoint's /models with this key and use the first
+        # model that answers a tool call; on a model/quota error it moves to the next one by itself.
+        self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider != "anthropic"
+        self.model = "" if self.auto else (model or PROVIDERS[provider]["model"])
+        self._bad_models: set[str] = set()
         self.temperature = temperature
         base_url = (base_url or PROVIDERS[provider]["base_url"] or "").rstrip("/")
         if not base_url:
@@ -87,7 +99,62 @@ class LLM:
         return await self._openai(system, messages, tools)
 
     # ------------------------------------------------------------------ OpenAI-compatible
+    async def list_models(self) -> list[str]:
+        url = self.base_url[:-len("/chat/completions")] if self.base_url.endswith("/chat/completions") else self.base_url
+        async with httpx.AsyncClient(timeout=30, trust_env=True) as c:
+            r = await c.get(url + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
+        if r.status_code >= 400:
+            raise RuntimeError(f"LLM HTTP {r.status_code} on /models: {r.text[:300]}")
+        d = r.json()
+        rows = d.get("data", d) if isinstance(d, dict) else d
+        ids = [m.get("id") if isinstance(m, dict) else str(m) for m in rows or []]
+        return [i for i in ids if i and not any(x in i.lower() for x in _SKIP)]
+
+    def _ordered(self, ids: list[str]) -> list[str]:
+        """LLM_MODEL_PREFER (comma list of names or name parts) goes first, in that order; the rest keep the endpoint's order."""
+        prefer = [p.strip().lower() for p in os.getenv("LLM_MODEL_PREFER", "").split(",") if p.strip()]
+        first = [i for p in prefer for i in ids if p in i.lower()]
+        return list(dict.fromkeys(first + ids))
+
+    async def pick_model(self) -> str:
+        ids = [i for i in self._ordered(await self.list_models()) if i not in self._bad_models]
+        if not ids:
+            raise RuntimeError("LLM auto model: the endpoint lists no usable chat model for this key"
+                               + (f" (tried: {', '.join(sorted(self._bad_models))})" if self._bad_models else ""))
+        probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
+                                                        "parameters": {"type": "object", "properties": {}}}}]
+        last = ""
+        for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
+            try:
+                await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
+                                                          tools=probe_tool, max_tokens=5)
+                self.model = mid
+                log.info("LLM auto model -> %s", mid)
+                return mid
+            except Exception as e:  # noqa: BLE001
+                last = str(e)[:200]
+                self._bad_models.add(mid)
+                log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
+        raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
+
     async def _openai(self, system, messages, tools):
+        if not self.auto:
+            return await self._openai_once(system, messages, tools)
+        for _ in range(5):
+            if not self.model:
+                await self.pick_model()
+            try:
+                return await self._openai_once(system, messages, tools)
+            except RuntimeError as e:
+                low = str(e).lower()
+                if not any(x in low for x in _MODEL_ERRS) and "http 404" not in low and "http 402" not in low:
+                    raise
+                log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
+                self._bad_models.add(self.model)
+                self.model = ""
+        raise RuntimeError("LLM auto model: several models failed in a row")
+
+    async def _openai_once(self, system, messages, tools):
         kw: dict[str, Any] = {"model": self.model, "messages": [{"role": "system", "content": system}] + messages,
                               "temperature": self.temperature}
         if tools:

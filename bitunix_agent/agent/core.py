@@ -308,7 +308,13 @@ class Agent:
             note = " Restart needed: send 'restart'." if name in NEEDS_RESTART else ""
             if err:
                 note += f" Warning: {err}"
-            if name == "LLM_API_KEY" and self.llm:
+            if name.startswith("LLM_") and self.llm and getattr(self.llm, "auto", False):
+                try:
+                    picked = await self.llm.pick_model()
+                    note += f" Brain online: {self.llm.provider} / auto -> {picked}."
+                except Exception as e:  # noqa: BLE001
+                    note += f" Auto model not ready yet: {str(e)[:200]}"
+            elif name == "LLM_API_KEY" and self.llm:
                 note += f" Brain online: {self.llm.provider} / {self.llm.model}."
             return f"Saved {name} = {mask(name, value) if value else '(removed)'}.{note}"
         low = t.lower()
