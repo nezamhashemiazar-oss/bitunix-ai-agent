@@ -13,7 +13,7 @@ SECRET_HINTS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASS")
 KNOWN = {
     "BITUNIX_API_KEY": "Bitunix API key", "BITUNIX_SECRET_KEY": "Bitunix secret key", "MARGIN_COIN": "default USDT",
     "DRY_RUN": "true = simulate orders, false = real trading", "BITUNIX_PROXY": "proxy for Bitunix REST (optional)",
-    "LLM_PROVIDER": "openai | anthropic | deepseek | openrouter | dashscope | custom", "LLM_MODEL": "model name, or auto (AutoSetModelByKey): picks a working model from the endpoint's /models list", "LLM_MODEL_PREFER": "with LLM_MODEL=auto: comma list of preferred model names/parts, tried first", "LLM_AUTO_MAX_TRIES": "with LLM_MODEL=auto: how many listed models to probe (default 15)",
+    "LLM_PROVIDER": "openai | anthropic | deepseek | openrouter | dashscope | custom", "LLM_MODEL": "model name, or auto (AutoSetModelByKey): picks a working model from the endpoint's /models list", "LLM_MODEL_PREFER": "with LLM_MODEL=auto: comma list of preferred model names/parts, tried first", "LLM_AUTO_MAX_TRIES": "with LLM_MODEL=auto: how many listed models to probe (default 15)", "LLM_AUTO_COOLDOWN_SEC": "with LLM_MODEL=auto: seconds a failed model is skipped before retrying it (default 600)",
     "LLM_API_KEY": "LLM key", "LLM_BASE_URL": "custom OpenAI-compatible URL", "LLM_TEMPERATURE": "0-1",
     "LLM_MAX_TOOL_ROUNDS": "max tool steps per message", "LLM_MAX_CONCURRENCY": "LLM requests at once (default 1)",
     "LLM_RETRIES": "retries on HTTP 429/5xx (default 3)", "AUTO_GUARD": "true/false: code-side breakeven + trailing (default true)",

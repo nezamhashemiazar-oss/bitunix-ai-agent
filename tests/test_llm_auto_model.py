@@ -85,3 +85,14 @@ def test_router_auto_used_when_accepted(monkeypatch):
     l = LLM("custom", "k", "auto", "https://x.test/v1")
     asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
     assert l.model == "auto"
+
+
+def test_parse_extra_data_and_sse():
+    from bitunix_agent.agent.llm import _parse_body
+    d = _parse_body('{"choices":[{"message":{"content":"hi"}}]}{"usage":{}}')
+    assert d["choices"][0]["message"]["content"] == "hi"
+    sse = ('data: {"id":"1","choices":[{"delta":{"content":"he"}}]}\n\n'
+           'data: {"id":"1","choices":[{"delta":{"content":"llo","tool_calls":[{"index":0,"id":"c1","function":{"name":"ping","arguments":"{}"}}]}}]}\n\n'
+           'data: [DONE]\n')
+    m = _parse_body(sse)["choices"][0]["message"]
+    assert m["content"] == "hello" and m["tool_calls"][0]["function"]["name"] == "ping"

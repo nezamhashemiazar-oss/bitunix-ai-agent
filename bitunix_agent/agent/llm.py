@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from types import SimpleNamespace as _NS
 from typing import Any
 
@@ -44,7 +45,7 @@ class LLM:
         # model that answers a tool call; on a model/quota error it moves to the next one by itself.
         self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider != "anthropic"
         self.model = "" if self.auto else (model or PROVIDERS[provider]["model"])
-        self._bad_models: set[str] = set()
+        self._bad_until: dict[str, float] = {}
         self.temperature = temperature
         base_url = (base_url or PROVIDERS[provider]["base_url"] or "").rstrip("/")
         if not base_url:
@@ -80,7 +81,7 @@ class LLM:
                 async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
                     r = await c.post(url, headers=headers, json=body)
             if r.status_code < 400:
-                return r.json()
+                return _parse_body(r.text)
             retryable = r.status_code == 429 or r.status_code >= 500
             if not retryable or attempt == retries or "insufficient_quota" in r.text:
                 raise RuntimeError(f"LLM HTTP {r.status_code}: {r.text[:500]}")
@@ -116,6 +117,14 @@ class LLM:
         first = [i for p in prefer for i in ids if p in i.lower()]
         return list(dict.fromkeys(first + ids))
 
+    def _mark_bad(self, mid: str) -> None:
+        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves."""
+        try:
+            cd = float(os.getenv("LLM_AUTO_COOLDOWN_SEC", "600"))
+        except ValueError:
+            cd = 600.0
+        self._bad_until[mid] = time.time() + cd
+
     async def pick_model(self) -> str:
         try:
             listed = await self.list_models()
@@ -123,12 +132,13 @@ class LLM:
             log.warning("LLM auto model: /models failed (%s); trying the endpoint's own 'auto'", str(e)[:120])
             listed = []
         # routers with their own smart routing (NovaRoute etc.) accept model="auto": try it first, then the list
-        ids = [i for i in self._ordered(listed + ["auto"]) if i not in self._bad_models]
+        now = time.time()
+        ids = [i for i in self._ordered(listed + ["auto"]) if self._bad_until.get(i, 0) <= now]
         if "auto" in ids and not any(p.strip() for p in os.getenv("LLM_MODEL_PREFER", "").split(",")):
             ids = ["auto"] + [i for i in ids if i != "auto"]
         if not ids:
             raise RuntimeError("LLM auto model: the endpoint lists no usable chat model for this key"
-                               + (f" (tried: {', '.join(sorted(self._bad_models))})" if self._bad_models else ""))
+                               + " (every listed model failed in the last few minutes)")
         probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
                                                         "parameters": {"type": "object", "properties": {}}}}]
         last = ""
@@ -141,7 +151,7 @@ class LLM:
                 return mid
             except Exception as e:  # noqa: BLE001
                 last = str(e)[:200]
-                self._bad_models.add(mid)
+                self._mark_bad(mid)
                 log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
         raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
 
@@ -158,7 +168,7 @@ class LLM:
                 if not any(x in low for x in _MODEL_ERRS) and "http 404" not in low and "http 402" not in low:
                     raise
                 log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
-                self._bad_models.add(self.model)
+                self._mark_bad(self.model)
                 self.model = ""
         raise RuntimeError("LLM auto model: several models failed in a row")
 
@@ -220,6 +230,53 @@ class LLM:
         return {"content": text, "tool_calls": calls, "raw_assistant": raw}
 
 
+def _parse_body(text: str) -> dict:
+    """Plain JSON, or what some routers send instead: a JSON object followed by extra data,
+    or a stream of SSE 'data:' chunks (assembled into one chat completion)."""
+    t = (text or "").strip()
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        pass
+    if t.startswith("{"):
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(t)
+            if isinstance(obj, dict) and ("choices" in obj or "content" in obj):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    content, calls, base = "", {}, {}
+    for line in t.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            ch = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        base = base or {k: v for k, v in ch.items() if k != "choices"}
+        for c in ch.get("choices") or []:
+            d = c.get("delta") or c.get("message") or {}
+            content += d.get("content") or ""
+            for tc in d.get("tool_calls") or []:
+                i = tc.get("index", len(calls))
+                cur = calls.setdefault(i, {"id": tc.get("id") or f"call_{i}", "type": "function",
+                                           "function": {"name": "", "arguments": ""}})
+                fn = tc.get("function") or {}
+                cur["function"]["name"] += fn.get("name") or ""
+                cur["function"]["arguments"] += fn.get("arguments") or ""
+                if tc.get("id"):
+                    cur["id"] = tc["id"]
+    if not base and not content and not calls:
+        raise RuntimeError(f"LLM returned an unreadable body: {t[:200]}")
+    msg = {"role": "assistant", "content": content or None,
+           "tool_calls": [calls[k] for k in sorted(calls)] or None}
+    return {**base, "choices": [{"index": 0, "message": msg}]}
+
+
 def _ns(o):
     """dict -> attribute object (so both HTTP and SDK-shaped responses parse the same way)."""
     if isinstance(o, dict):
@@ -240,6 +297,7 @@ class _HttpOpenAI:
         headers = {"Authorization": f"Bearer {llm.api_key}", "Content-Type": "application/json"}
         if llm.provider == "openrouter":
             headers.update({"HTTP-Referer": "https://github.com/bitunix-ai-agent", "X-Title": "Bitunix AI Agent"})
+        kw.setdefault("stream", False)
         d = await llm._post(url, headers, kw)
         for ch in d.get("choices", []):
             ch.setdefault("message", {}).setdefault("tool_calls", None)
