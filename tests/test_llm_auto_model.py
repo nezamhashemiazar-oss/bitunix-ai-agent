@@ -43,6 +43,8 @@ def test_auto_switches_when_model_runs_out(monkeypatch):
             return httpx.Response(200, json={"data": [{"id": "good"}, {"id": "other"}]})
         import json
         m = json.loads(req.content)["model"]
+        if m == "auto":
+            return httpx.Response(404, json={"error": {"code": "model_not_found"}})
         if m == "good" and state["good_dead"]:
             return httpx.Response(402, json={"error": {"code": "free_tier_quota_exceeded"}})
         return _ok(m)
@@ -71,3 +73,15 @@ def test_prefer_order(monkeypatch):
 def test_fixed_model_unchanged():
     l = LLM("custom", "k", "agnes-3.0-flash", "https://x.test/v1")
     assert not l.auto and l.model == "agnes-3.0-flash"
+
+
+def test_router_auto_used_when_accepted(monkeypatch):
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "x"}]})
+        import json
+        return _ok(json.loads(req.content)["model"])
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "auto"

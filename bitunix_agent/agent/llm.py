@@ -117,7 +117,15 @@ class LLM:
         return list(dict.fromkeys(first + ids))
 
     async def pick_model(self) -> str:
-        ids = [i for i in self._ordered(await self.list_models()) if i not in self._bad_models]
+        try:
+            listed = await self.list_models()
+        except Exception as e:  # noqa: BLE001
+            log.warning("LLM auto model: /models failed (%s); trying the endpoint's own 'auto'", str(e)[:120])
+            listed = []
+        # routers with their own smart routing (NovaRoute etc.) accept model="auto": try it first, then the list
+        ids = [i for i in self._ordered(listed + ["auto"]) if i not in self._bad_models]
+        if "auto" in ids and not any(p.strip() for p in os.getenv("LLM_MODEL_PREFER", "").split(",")):
+            ids = ["auto"] + [i for i in ids if i != "auto"]
         if not ids:
             raise RuntimeError("LLM auto model: the endpoint lists no usable chat model for this key"
                                + (f" (tried: {', '.join(sorted(self._bad_models))})" if self._bad_models else ""))
