@@ -341,6 +341,9 @@ class TradingEngine:
                        sl_stop_type: str = "MARK_PRICE", tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
                        tp_order_price=None, sl_order_price=None) -> dict:
         symbol = normalize_symbol(symbol)
+        if isinstance(take_profit, (list, tuple)):
+            return await self.set_tp_ladder(symbol=symbol, prices=list(take_profit), side=side, position_id=position_id,
+                                            tp_stop_type=tp_stop_type, stop_loss=stop_loss, sl_stop_type=sl_stop_type)
         if take_profit is None and stop_loss is None:
             return {"ok": False, "problems": ["give take_profit and/or stop_loss (30006)"]}
         pos = await self.find_position(symbol, side, position_id)
@@ -388,6 +391,82 @@ class TradingEngine:
                 args["slOrderPrice"] = rules.round_price(sl_order_price or sl)
         res = await self.rest.place_tpsl_order(**args)
         return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res}
+
+    async def set_tp_ladder(self, *, symbol: str, prices, percents=None, side: str | None = None,
+                            position_id: str | None = None, tp_stop_type: str = "MARK_PRICE", stop_loss=None,
+                            sl_stop_type: str = "MARK_PRICE") -> dict:
+        """Take-profit ladder: one PARTIAL TP order per price (place_tpsl_order with tpQty), so the rungs never
+        replace each other. percents = share of the position per rung (default equal split); the last rung takes
+        what is left after rounding, and a rung smaller than minTradeVolume is merged into the next one.
+        stop_loss (optional) goes on the whole-position TP/SL order."""
+        symbol = normalize_symbol(symbol)
+        if isinstance(prices, (int, float, str, Decimal)):
+            prices = [prices]
+        prices = [p for p in (prices or []) if p not in (None, "")]
+        if not prices:
+            return {"ok": False, "problems": ["give prices: the take-profit price of each rung"]}
+        pos = await self.find_position(symbol, side, position_id)
+        if not pos:
+            return {"ok": False, "problems": [f"no open position on {symbol}"],
+                    "hint": "open the position first, then set the ladder"}
+        rules = await self.symbols.get(symbol)
+        mark = await self.mark_price(symbol)
+        long = pos_is_long(pos)
+        tps = sorted({rules.round_price(p) for p in prices}, reverse=not long)  # nearest rung first
+        problems = []
+        for tp in tps:
+            problems += self.check_tpsl(pos_direction(pos), mark, tp, None, pos.get("liqPrice"))
+        if problems:
+            return {"ok": False, "stage": "preflight", "problems": problems, "mark_price": str(mark)}
+        n = len(tps)
+        if percents and len(percents) == n:
+            shares = [D(x) for x in percents]
+        else:
+            shares = [D(100) / n] * n
+        total = D(pos["qty"])
+        minq = D(rules.min_trade_volume or 0)
+        qtys, used = [], D(0)
+        for i, sh in enumerate(shares):
+            q = total - used if i == n - 1 else rules.round_qty(total * sh / D(sum(shares)))
+            q = min(q, total - used)
+            qtys.append(q)
+            used += q
+        # merge rungs below the exchange minimum into the next rung (the last one into the previous)
+        merged_tp, merged_q, carry = [], [], D(0)
+        for tp, q in zip(tps, qtys):
+            q += carry
+            if q < minq or q <= 0:
+                carry = q
+                continue
+            carry = D(0)
+            merged_tp.append(tp)
+            merged_q.append(q)
+        if carry > 0:
+            if merged_q:
+                merged_q[-1] += carry
+            else:
+                merged_tp, merged_q = [tps[-1]], [carry]
+        pid = pos["positionId"]
+        placed, errors = [], []
+        for tp, q in zip(merged_tp, merged_q):
+            try:
+                res = await self.rest.place_tpsl_order(symbol=symbol, positionId=pid, tpPrice=tp, tpStopType=tp_stop_type,
+                                                       tpOrderType="MARKET", tpQty=fmt_decimal(q))
+                placed.append({"tp": str(tp), "qty": fmt_decimal(q), "result": res})
+            except BitunixAPIError as e:
+                errors.append({"tp": str(tp), "qty": fmt_decimal(q), "error": str(e)})
+        sl_res = None
+        if stop_loss is not None:
+            sl_res = await self.set_tpsl(symbol=symbol, position_id=pid, stop_loss=stop_loss, sl_stop_type=sl_stop_type)
+        out = {"ok": not errors and bool(placed), "symbol": symbol, "position_id": pid, "rungs": placed,
+               "position_qty": fmt_decimal(total)}
+        if len(merged_tp) < n:
+            out["note"] = f"{n - len(merged_tp)} rung(s) merged: position too small for {n} rungs at minTradeVolume {minq}"
+        if errors:
+            out["errors"] = errors
+        if sl_res is not None:
+            out["stop_loss"] = sl_res
+        return out
 
     async def current_stop(self, symbol: str, position_id: str, long: bool | None = None) -> Decimal | None:
         """The tightest stop-loss on this position, or None. Counts every pending TP/SL order with an SL price,

@@ -9,6 +9,7 @@ Two layers:
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import math
 import operator
@@ -135,6 +136,8 @@ def build_tools() -> dict[str, Tool]:
         "leverage": _d("set leverage before opening (only changed if different)", I),
         "margin_mode": {"type": "string", "enum": ["ISOLATION", "CROSS"]},
         "take_profit": N, "stop_loss": N,
+        "take_profits": {"type": "array", "items": N,
+                         "description": "TP ladder: 2-4 prices, placed as separate partial TPs right after the fill"},
         "tp_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
         "sl_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
         "tp_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
@@ -149,7 +152,21 @@ def build_tools() -> dict[str, Tool]:
          "symbol's precision, sets leverage & margin mode if needed, validates TP/SL direction, HEDGE mode (tradeSide OPEN), "
          "splits oversize orders. Attach TP/SL in the same call.", _obj(trade_props, ["symbol", "side"]), mutating=True)
     async def _open(ctx, **a):
-        return await ctx.services.engine.open_position(**a)
+        ladder = a.pop("take_profits", None)
+        if isinstance(a.get("take_profit"), (list, tuple)):
+            ladder = list(a.pop("take_profit"))
+        res = await ctx.services.engine.open_position(**a)
+        if ladder and isinstance(res, dict) and res.get("ok") and not res.get("dry_run"):
+            eng = ctx.services.engine
+            lad = None
+            for _ in range(10):  # the market fill shows up as a position within a few seconds
+                await asyncio.sleep(1.0)
+                lad = await eng.set_tp_ladder(symbol=a["symbol"], side=a.get("side"), prices=ladder,
+                                              tp_stop_type=a.get("tp_stop_type") or "MARK_PRICE")
+                if lad.get("ok") or "no open position" not in str(lad.get("problems")):
+                    break
+            res["tp_ladder"] = lad
+        return res
 
     @add("close_position", "Close a position fully (flash close) or partially (percent or qty), market or limit. HEDGE mode: tradeSide CLOSE + positionId.",
          _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "position_id": S,
@@ -174,6 +191,17 @@ def build_tools() -> dict[str, Tool]:
                                                                          "tp_order_price", "sl_order_price")}}, ["symbol"]), mutating=True)
     async def _tpsl(ctx, **a):
         return await ctx.services.engine.set_tpsl(**a)
+
+    @add("set_tp_ladder", "Take-profit LADDER on an open position: one partial TP order per price, so rungs never replace "
+         "each other (use this for 2-4 TP levels, NOT set_tpsl repeated). percents = share per rung (default equal). "
+         "Optional stop_loss for the whole position.",
+         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "position_id": S,
+               "prices": {"type": "array", "items": N, "description": "TP price of each rung"},
+               "percents": {"type": "array", "items": N, "description": "share of the position per rung, e.g. [25,25,25,25]"},
+               "stop_loss": N, "tp_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]}},
+              ["symbol", "prices"]), mutating=True)
+    async def _ladder(ctx, **a):
+        return await ctx.services.engine.set_tp_ladder(**a)
 
     @add("move_stop_to_breakeven", "Move the stop loss to entry (+ small offset %) for a position.",
          _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "offset_pct": N}, ["symbol"]), mutating=True)
