@@ -7,7 +7,7 @@ import os
 from decimal import Decimal
 from typing import Awaitable, Callable
 
-from ..exchange.symbols import D
+from ..exchange.symbols import D, normalize_symbol
 from ..storage.db import DB
 from .trading import TradingEngine
 
@@ -81,7 +81,7 @@ class Monitor:
                     if not pos:
                         self.db.stop_trailing(t["position_id"])
                         continue
-                    price = await self.engine.mark_price(t["symbol"])
+                    price = await self._trail_price(t["symbol"])
                     long = str(t["side"]).upper() in ("LONG", "BUY")
                     if t["activation_price"] and ((long and price < D(t["activation_price"])) or (not long and price > D(t["activation_price"]))):
                         continue
@@ -100,12 +100,26 @@ class Monitor:
                             continue
                         if cur is not None and ((long and sl <= cur) or (not long and sl >= cur)):
                             continue
-                        res = await self.engine.set_tpsl(symbol=t["symbol"], position_id=t["position_id"], stop_loss=sl)
+                        res = await self.engine.set_tpsl(symbol=t["symbol"], position_id=t["position_id"], stop_loss=sl,
+                                                           sl_stop_type=_sl_stop_type())
                         if res.get("ok"):
                             log.info("trailing SL %s -> %s", t["position_id"], sl)
             except Exception:
                 log.exception("trailing loop")
-            await asyncio.sleep(max(self.poll, 3))
+            await asyncio.sleep(max(0.2, _env_float("TRAIL_POLL_SEC", 1.0)))
+
+    async def _trail_price(self, symbol: str) -> Decimal:
+        """Price the trailing stop follows: TRAIL_PRICE_TYPE=LAST (default, real-time WS ticker) or MARK.
+        Subscribes the symbol's WS ticker so the price is live, not a REST snapshot."""
+        if os.environ.get("TRAIL_PRICE_TYPE", "LAST").strip().upper().startswith("MARK"):
+            return await self.engine.mark_price(symbol)
+        ws = getattr(self.engine, "ws", None)
+        if ws is not None:
+            try:
+                await ws.subscribe(normalize_symbol(symbol), "ticker")
+            except Exception:
+                log.debug("ticker subscribe failed for %s", symbol)
+        return await self.engine.last_price(symbol)
 
     # ---------------------------------------------------------------- auto guard (no LLM)
     async def _guard_loop(self):
@@ -139,7 +153,8 @@ class Monitor:
                 continue
             done = self._guard_done.setdefault(pid, set())
             if roi >= be_roi and "be" not in done:
-                res = await self.engine.move_stop_to_breakeven(sym, position_id=pid, offset_pct=be_off_roi / position_leverage(p))
+                res = await self.engine.move_stop_to_breakeven(sym, position_id=pid, offset_pct=be_off_roi / position_leverage(p),
+                                                             sl_stop_type=_sl_stop_type())
                 if res.get("ok"):
                     done.add("be")
                     if not res.get("unchanged"):
@@ -217,6 +232,12 @@ def _is_quiet(reply: str | None, last: str | None) -> bool:
         norm = lambda x: re.sub(r"[\d.,:%+\-~]+", "#", x)
         return norm(r) == norm(last)
     return False
+
+
+def _sl_stop_type() -> str:
+    """Trigger for guard stops (breakeven + trailing): GUARD_SL_STOP_TYPE=LAST_PRICE (default) or MARK_PRICE."""
+    v = os.environ.get("GUARD_SL_STOP_TYPE", "LAST_PRICE").strip().upper()
+    return "MARK_PRICE" if v.startswith("MARK") else "LAST_PRICE"
 
 
 def _env_float(name: str, default: float) -> float:

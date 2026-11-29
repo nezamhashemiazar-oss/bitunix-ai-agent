@@ -18,3 +18,11 @@ def test_current_stop_sees_partial_sl_and_picks_tightest():
     eng.rest = R()
     assert asyncio.run(eng.current_stop("EVAAUSDT", "1", True)) == Decimal("2.68")
     assert asyncio.run(eng.current_stop("EVAAUSDT", "1", False)) == Decimal("2.60")
+
+
+def test_guard_sl_stop_type_default_last(monkeypatch):
+    from bitunix_agent.engine.monitor import _sl_stop_type
+    monkeypatch.delenv("GUARD_SL_STOP_TYPE", raising=False)
+    assert _sl_stop_type() == "LAST_PRICE"
+    monkeypatch.setenv("GUARD_SL_STOP_TYPE", "mark")
+    assert _sl_stop_type() == "MARK_PRICE"

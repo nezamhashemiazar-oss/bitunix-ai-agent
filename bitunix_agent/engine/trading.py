@@ -402,7 +402,7 @@ class TradingEngine:
         return max(stops) if long else min(stops)
 
     async def move_stop_to_breakeven(self, symbol: str, side: str | None = None, offset_pct: float = 0.05,
-                                     position_id: str | None = None) -> dict:
+                                     position_id: str | None = None, sl_stop_type: str = "MARK_PRICE") -> dict:
         pos = await self.find_position(symbol, side, position_id)
         if not pos:
             return {"ok": False, "problems": ["no position"]}
@@ -417,7 +417,7 @@ class TradingEngine:
             cur = None
         if cur is not None and ((long and cur >= sl) or (not long and cur <= sl)):
             return {"ok": True, "unchanged": True, "reason": f"current stop {cur} is already tighter than breakeven {sl}"}
-        return await self.set_tpsl(symbol=symbol, position_id=pos["positionId"], stop_loss=sl)
+        return await self.set_tpsl(symbol=symbol, position_id=pos["positionId"], stop_loss=sl, sl_stop_type=sl_stop_type)
 
     # ------------------------------------------------------------------ ladders
     async def ladder_orders(self, *, symbol: str, side: str, total_qty=None, total_notional_usdt=None, price_from, price_to,
