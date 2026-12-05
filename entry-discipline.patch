@@ -1,0 +1,666 @@
+diff -ruN orig/bitunix-ai-agent-main/.env.example bitunix-ai-agent-main/.env.example
+--- orig/bitunix-ai-agent-main/.env.example	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/.env.example	2026-12-05 08:04:19.085360887 +0000
+@@ -25,13 +25,24 @@
+ CONFIRM_ABOVE_NOTIONAL=500
+ 
+ # ================= Guard rails (0 = off). Violations come back as an adjusted plan, never a flat "no".
+-RISK_MAX_LEVERAGE=50
++RISK_MAX_LEVERAGE=10
+ RISK_MAX_POSITION_NOTIONAL=0
+ RISK_MAX_RISK_PER_TRADE_PCT=0
+ RISK_DAILY_LOSS_LIMIT=0
+ RISK_REQUIRE_STOP_LOSS=false
+ RISK_SYMBOL_ALLOWLIST=
+ 
++# ---- Entry discipline: don't chase extended moves, don't re-enter right after a loss (WAIT is a valid outcome)
++RISK_ENTRY_GUARD=true
++RISK_MAX_RSI_LONG=70
++RISK_MIN_RSI_SHORT=30
++RISK_MAX_EXTENSION_ATR=2
++RISK_MAX_RECENT_MOVE_PCT=10
++RISK_RECENT_MOVE_BARS=8
++RISK_LOSS_COOLDOWN_MIN=30
++RISK_MAX_CONSEC_LOSSES=2
++RISK_LOSS_PAUSE_MIN=120
++
+ # ================= Telegram (from @BotFather). Put YOUR numeric user id in the allow list.
+ TELEGRAM_BOT_TOKEN=
+ # If Telegram is filtered on your network: point it at your VPN app's local proxy (v2rayNG default socks5://127.0.0.1:10808,
+diff -ruN orig/bitunix-ai-agent-main/README.md bitunix-ai-agent-main/README.md
+--- orig/bitunix-ai-agent-main/README.md	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/README.md	2026-12-05 08:05:15.604046019 +0000
+@@ -21,7 +21,7 @@
+ python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+ pip install -r requirements-dev.txt
+ cp .env.example .env                                    # fill in keys
+-pytest                                                  # 111 tests, offline + live public API
++pytest                                                  # 171 tests, offline + live public API
+ python -m bitunix_agent --check                         # verifies keys, signature, permissions
+ python -m bitunix_agent --cli                           # chat in the terminal
+ python -m bitunix_agent                                 # Telegram + Slack + HTTP API together
+@@ -68,6 +68,14 @@
+ - Every exchange action is journaled in SQLite (`trade_journal` tool, `/v1/journal`).
+ - Telegram/Slack allow lists by user id; HTTP API protected by a bearer token.
+ - POST requests are never blindly re-sent after a network error; every order carries a clientId so state can be checked.
++- **Entry discipline (on by default, `RISK_ENTRY_GUARD=true`):** an entry is refused with a WAIT plan when price is already
++  chasing: RSI14 above `RISK_MAX_RSI_LONG` (70) for a long or below `RISK_MIN_RSI_SHORT` (30) for a short, more than
++  `RISK_MAX_EXTENSION_ATR` (2) ATRs from EMA20, or a move over `RISK_MAX_RECENT_MOVE_PCT` (10%) in the last `RISK_RECENT_MOVE_BARS` (8) bars.
++  Checked on 15m and 1h, and it fails closed if candles can't be read. Applies to open, reverse and ladder orders.
++- **Loss cool-down:** after a losing close the symbol gets no new entry on either side for `RISK_LOSS_COOLDOWN_MIN` (30) minutes.
++  After `RISK_MAX_CONSEC_LOSSES` (2) losing closes in a row it pauses for `RISK_LOSS_PAUSE_MIN` (120) minutes.
++- Default leverage cap is now 10x (`RISK_MAX_LEVERAGE`). Closed-position PnL feeds `RISK_DAILY_LOSS_LIMIT`, which was not wired before.
++- `skip_risk=true` is the only override, and the agent is told to use it only when the user explicitly asks.
+ 
+ ## Doc vs live-API differences handled for you
+ Verified against the live API on 2026-11-26:
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/agent/core.py bitunix-ai-agent-main/bitunix_agent/agent/core.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/agent/core.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/agent/core.py	2026-12-05 08:04:14.460657505 +0000
+@@ -40,7 +40,8 @@
+   read the error hint, call api_docs, fix the parameters, use a different tool, compute it yourself, or schedule it.
+ - If something truly needs the user (a missing API permission, an IP whitelist, funds), say exactly what to do and offer
+   the closest thing you can do right now.
+-- If a guard rail blocks a trade, present the adjusted_plan it returned and ask which they want. Never silently drop a trade.
++- If a guard rail blocks a trade, present the adjusted_plan it returned (a WAIT is one of those plans) and ask which they want.
++  Never silently drop a trade.
+ 
+ HOW YOU TRADE
+ - Before any order: know the price (market_snapshot), the rules (min qty, precision, max leverage) and the account (account_overview).
+@@ -53,6 +54,18 @@
+ - Suggest a stop loss when the user opens without one, but respect their call.
+ - DRY_RUN={dry_run}: when true, say clearly that orders are simulated.
+ 
++ENTRY DISCIPLINE (read before every open, ladder or reverse)
++- Opening a trade is a choice, and WAIT is a valid answer. If the engine blocks an entry as WAIT (overbought or oversold RSI,
++  price extended from EMA20, a fast move already done, or a symbol in cool-down), that is a decision, not a failure.
++  Say WAIT plainly, name the level or structure you need to see, and offer an alert (create_alert) for it.
++  This does not break the golden rule: the tool did its job.
++- Do not chase. Never open a long because indicators agree after a pump, or a short after a dump. Prefer a pullback to EMA20,
++  or a confirmed break with structure (higher low for longs, lower high for shorts), over a fresh signal at the extreme.
++- Do not flip direction right after a loss. A symbol in cool-down or pause stays off-limits until it expires; explain that.
++- Several indicators agreeing usually means they all react to the same move. Count that as one signal, not several.
++- Losing trades are information: if the last losses on a symbol share the same mistake, say so before proposing another entry.
++- Override (skip_risk=true) only when the user explicitly asks to override, and say that you did.
++
+ ANALYSIS
+ - Use technical_analysis / multi_timeframe_analysis / market_snapshot / funding_scan / scan_market and real numbers.
+ - Give a clear view (bias, key levels, invalidation, plan with entry/SL/TP and R:R). Label opinions as opinions; no guarantees.
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/agent/tools.py bitunix-ai-agent-main/bitunix_agent/agent/tools.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/agent/tools.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/agent/tools.py	2026-12-05 08:04:04.815279982 +0000
+@@ -225,7 +225,8 @@
+ 
+     @add("ladder_orders", "Scale in with several LIMIT orders evenly spaced between price_from and price_to.",
+          _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "total_qty": N, "total_notional_usdt": N,
+-               "price_from": N, "price_to": N, "count": I, "leverage": I, "take_profit": N, "stop_loss": N},
++               "price_from": N, "price_to": N, "count": I, "leverage": I, "take_profit": N, "stop_loss": N,
++               "skip_risk": _d("only when the user explicitly overrides the entry guard", B)},
+               ["symbol", "side", "price_from", "price_to"]), mutating=True)
+     async def _ladder(ctx, **a):
+         return await ctx.services.engine.ladder_orders(**a)
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/config.py bitunix-ai-agent-main/bitunix_agent/config.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/config.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/config.py	2026-12-05 08:03:37.121661199 +0000
+@@ -113,13 +113,24 @@
+     confirm_above_notional: float = field(default_factory=lambda: _f("CONFIRM_ABOVE_NOTIONAL", 500))
+ 
+     # ---------------- Risk guard rails (the agent works around them, it never just refuses)
+-    max_leverage: int = field(default_factory=lambda: int(_f("RISK_MAX_LEVERAGE", 50)))
++    max_leverage: int = field(default_factory=lambda: int(_f("RISK_MAX_LEVERAGE", 10)))
+     max_position_notional: float = field(default_factory=lambda: _f("RISK_MAX_POSITION_NOTIONAL", 0))   # 0 = off
+     max_risk_per_trade_pct: float = field(default_factory=lambda: _f("RISK_MAX_RISK_PER_TRADE_PCT", 0))  # 0 = off
+     daily_loss_limit: float = field(default_factory=lambda: _f("RISK_DAILY_LOSS_LIMIT", 0))             # 0 = off
+     require_stop_loss: bool = field(default_factory=lambda: _b("RISK_REQUIRE_STOP_LOSS", False))
+     symbol_allowlist: list[str] = field(default_factory=lambda: _list("RISK_SYMBOL_ALLOWLIST"))
+ 
++    # ---------------- Entry discipline: don't chase, don't re-enter right after a loss
++    entry_guard: bool = field(default_factory=lambda: _b("RISK_ENTRY_GUARD", True))          # block entries into extended moves
++    max_rsi_long: float = field(default_factory=lambda: _f("RISK_MAX_RSI_LONG", 70))         # no LONG when RSI14 is above this
++    min_rsi_short: float = field(default_factory=lambda: _f("RISK_MIN_RSI_SHORT", 30))       # no SHORT when RSI14 is below this
++    max_extension_atr: float = field(default_factory=lambda: _f("RISK_MAX_EXTENSION_ATR", 2.0))  # |close - EMA20| in ATRs
++    max_recent_move_pct: float = field(default_factory=lambda: _f("RISK_MAX_RECENT_MOVE_PCT", 10))  # move over lookback bars
++    recent_move_bars: int = field(default_factory=lambda: int(_f("RISK_RECENT_MOVE_BARS", 8)))
++    loss_cooldown_min: float = field(default_factory=lambda: _f("RISK_LOSS_COOLDOWN_MIN", 30))  # after a losing close: no entry on that symbol (either side)
++    max_consec_losses: int = field(default_factory=lambda: int(_f("RISK_MAX_CONSEC_LOSSES", 2)))  # losing closes in a row on one symbol
++    loss_pause_min: float = field(default_factory=lambda: _f("RISK_LOSS_PAUSE_MIN", 120))       # pause length after that many losses
++
+     # ---------------- Interfaces
+     telegram_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", ""))
+     telegram_allowed_users: list[str] = field(default_factory=lambda: _list("TELEGRAM_ALLOWED_USER_IDS"))
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/engine/indicators.py bitunix-ai-agent-main/bitunix_agent/engine/indicators.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/engine/indicators.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/engine/indicators.py	2026-12-05 08:03:32.865862418 +0000
+@@ -175,3 +175,23 @@
+         "recent_swing_highs": [r(x) for x in rh], "recent_swing_lows": [r(x) for x in rl],
+         "trend": trend,
+     }
++
++
++def entry_context(candles: list[dict], lookback: int = 8) -> dict:
++    """Where price sits right now, for the entry guard: RSI(14), distance from EMA20 in ATRs (signed),
++    and the % move over the last `lookback` bars. A long into RSI > 70 or far above EMA20 is chasing a move
++    that has already happened; this is what the guard checks before an order is sent."""
++    c = [float(x["close"]) for x in candles]
++    h = [float(x["high"]) for x in candles]
++    l = [float(x["low"]) for x in candles]
++    if len(c) < 30:
++        return {"error": f"need >= 30 candles, got {len(c)}"}
++    last = c[-1]
++    e20 = ema(c, 20)[-1]
++    a = atr(h, l, c)[-1]
++    r = rsi(c)[-1]
++    ext = (last - e20) / a if (e20 is not None and a) else None
++    move = (last / c[-1 - lookback] - 1) * 100 if len(c) > lookback and c[-1 - lookback] else None
++    def r2(x, p=2):
++        return None if x is None else round(x, p)
++    return {"last": last, "rsi14": r2(r), "ext_atr": r2(ext), "move_pct_lookback": r2(move), "lookback_bars": lookback}
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/engine/monitor.py bitunix-ai-agent-main/bitunix_agent/engine/monitor.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/engine/monitor.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/engine/monitor.py	2026-12-05 08:04:09.991569990 +0000
+@@ -181,7 +181,7 @@
+                         prompt = prompt.removeprefix("!ALWAYS ")
+                         if not always:
+                             prompt += ("\n\n(Quiet task: message the user ONLY if something happened since the last run: "
+-                                       "an entry/exit signal, an order placed or filled, TP/SL hit, a NEW error, or a big move. "
++                                       "a position opened or closed, an order placed or filled, TP/SL hit, a NEW error, or a big move. "
+                                        "Otherwise reply with exactly: SILENT)")
+                         reply = await self.run_agent(t["chat_id"], f"[Scheduled task {t['id']}] {prompt}")
+                         if not always and _is_quiet(reply, self._last_task_reply.get(t["id"])):
+@@ -198,12 +198,27 @@
+         while True:
+             evt = await q.get()
+             try:
++                self._on_position_close(evt)
+                 text = self._format_event(evt)
+                 if text:
+                     await self._broadcast(text)
+             except Exception:
+                 log.exception("event format")
+ 
++    def _on_position_close(self, evt: dict):
++        """Feed every closed position's realized PnL into the risk layer: daily loss limit + per-symbol loss cool-down."""
++        if evt.get("kind") != "position":
++            return
++        d = evt.get("data") or {}
++        if d.get("event") != "CLOSE" or not d.get("symbol"):
++            return
++        try:
++            realized = D(d.get("realizedPNL") or 0)
++        except Exception:
++            log.warning("position close without a readable realizedPNL: %s", d.get("positionId"))
++            return
++        self.engine.risk.record_close(str(d["symbol"]), realized)
++
+     def _format_event(self, evt: dict) -> str | None:
+         k, d = evt.get("kind"), evt.get("data") or {}
+         if k == "order":
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/engine/risk.py bitunix-ai-agent-main/bitunix_agent/engine/risk.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/engine/risk.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/engine/risk.py	2026-12-05 08:05:07.150373062 +0000
+@@ -1,4 +1,8 @@
+-"""Risk guard rails. They never just say no: every violation comes back with a concrete adjusted plan."""
++"""Risk guard rails. They never just say no: every violation comes back with a concrete adjusted plan.
++
++Entry discipline (added): an order is also blocked when price is already extended (chasing), and a symbol
++is put on cool-down after a losing close so the agent can't flip straight back into the same mess.
++"""
+ from __future__ import annotations
+ 
+ import time
+@@ -25,15 +29,37 @@
+         self.kill_switch = False
+         self._day = time.strftime("%Y-%m-%d")
+         self.realized_today = Decimal(0)
++        self._clock = time.time                      # replaced in tests
++        self._last_loss_at: dict[str, float] = {}     # symbol -> time of last losing close
++        self._consec_losses: dict[str, int] = {}      # symbol -> losing closes in a row
++        self._paused_until: dict[str, float] = {}     # symbol -> time the pause ends
+ 
++    # ------------------------------------------------------------------ bookkeeping
+     def record_realized(self, pnl: Decimal):
+         today = time.strftime("%Y-%m-%d")
+         if today != self._day:
+             self._day, self.realized_today = today, Decimal(0)
+         self.realized_today += pnl
+ 
++    def record_close(self, symbol: str, realized: Decimal, now: float | None = None):
++        """Call once per closed position (from the position WebSocket CLOSE event). Feeds the daily loss limit
++        and the per-symbol loss cool-down. Before this was wired, RISK_DAILY_LOSS_LIMIT never triggered."""
++        now = self._clock() if now is None else now
++        self.record_realized(realized)
++        sym = symbol.upper()
++        if realized < 0:
++            self._last_loss_at[sym] = now
++            n = self._consec_losses.get(sym, 0) + 1
++            if self.s.max_consec_losses and n >= self.s.max_consec_losses:
++                self._paused_until[sym] = now + self.s.loss_pause_min * 60
++                n = 0
++            self._consec_losses[sym] = n
++        else:
++            self._consec_losses[sym] = 0
++
++    # ------------------------------------------------------------------ checks
+     def check_open(self, *, symbol: str, qty: Decimal, price: Decimal, leverage: int, stop_loss: Decimal | None,
+-                   equity: Decimal | None, side: str) -> RiskVerdict:
++                   equity: Decimal | None, side: str, entry: dict | None = None) -> RiskVerdict:
+         v = RiskVerdict(ok=True)
+         adj: dict = {}
+         if self.kill_switch:
+@@ -58,16 +84,100 @@
+                 adj["qty"] = str(cap / abs(price - stop_loss))
+         if self.s.daily_loss_limit and self.realized_today <= -Decimal(str(self.s.daily_loss_limit)):
+             v.violations.append(f"Daily loss limit {self.s.daily_loss_limit} reached ({self.realized_today:.2f}).")
++        v.violations += self._cooldown_violations(symbol, adj)
++        v.violations += self._entry_violations(side, entry, adj)
+         if stop_loss is None:
+             v.warnings.append("No stop loss on this trade.")
+         if leverage >= 25:
+             v.warnings.append(f"High leverage {leverage}x: a {100 / leverage:.2f}% move against you wipes the initial margin.")
+         v.ok = not v.violations
++        if v.violations:
++            adj["action"] = "WAIT"  # the agent presents this as 'wait', not as a refusal
+         v.adjusted = adj
+         return v
+ 
++    def check_entry_only(self, *, symbol: str, side: str, entry: dict | None) -> RiskVerdict:
++        """Cool-down + don't-chase only, for order types that don't go through check_open (ladders)."""
++        adj: dict = {}
++        v = RiskVerdict(ok=True)
++        v.violations = self._cooldown_violations(symbol, adj) + self._entry_violations(side, entry, adj)
++        v.ok = not v.violations
++        if v.violations:
++            adj["action"] = "WAIT"
++        v.adjusted = adj
++        return v
++
++    def _cooldown_violations(self, symbol: str, adj: dict) -> list[str]:
++        sym, now, out = symbol.upper(), self._clock(), []
++        paused = self._paused_until.get(sym, 0)
++        if paused > now:
++            mins = (paused - now) / 60
++            out.append(f"{symbol} is paused for {mins:.0f} more min after repeated losses. "
++                       f"This is a cool-off, not a new signal: wait it out or let the user override with skip_risk=true.")
++            adj["wait_minutes"] = round(mins)
++            return out
++        last = self._last_loss_at.get(sym)
++        if self.s.loss_cooldown_min and last is not None and now - last < self.s.loss_cooldown_min * 60:
++            mins = (last + self.s.loss_cooldown_min * 60 - now) / 60
++            out.append(f"{symbol} closed at a loss {(now - last) / 60:.0f} min ago. Cool-down: no new entry on this symbol "
++                       f"(either side) for {mins:.0f} more min.")
++            adj["wait_minutes"] = round(mins)
++        return out
++
++    def _entry_violations(self, side: str, entry: dict | None, adj: dict) -> list[str]:
++        """Don't chase. `entry` is {interval: indicators.entry_context(...)} computed right before the order.
++        One line per rule, listing the timeframes that tripped it (keeps the message short on a phone)."""
++        if not self.s.entry_guard or entry is None:
++            return []
++        is_long = str(side).upper() in ("LONG", "BUY")
++        out: list[str] = []
++        hits: dict[str, list[str]] = {}
++        for iv, ctx in entry.items():
++            if ctx.get("error"):
++                out.append(f"Could not read {iv} candles, so the entry context is unknown. Retry in a moment, "
++                           f"or pass skip_risk=true if the user accepts entering blind.")
++                continue
++            rsi, ext, mv, lb = ctx.get("rsi14"), ctx.get("ext_atr"), ctx.get("move_pct_lookback"), ctx.get("lookback_bars")
++            if is_long:
++                if rsi is not None and rsi > self.s.max_rsi_long:
++                    hits.setdefault("rsi", []).append(f"{iv} RSI {rsi}")
++                if ext is not None and ext > self.s.max_extension_atr:
++                    hits.setdefault("ext", []).append(f"{iv} {ext} ATR above EMA20")
++                if mv is not None and mv > self.s.max_recent_move_pct:
++                    hits.setdefault("move", []).append(f"{iv} +{mv}% in {lb} bars")
++            else:
++                if rsi is not None and rsi < self.s.min_rsi_short:
++                    hits.setdefault("rsi", []).append(f"{iv} RSI {rsi}")
++                if ext is not None and ext < -self.s.max_extension_atr:
++                    hits.setdefault("ext", []).append(f"{iv} {abs(ext)} ATR below EMA20")
++                if mv is not None and mv < -self.s.max_recent_move_pct:
++                    hits.setdefault("move", []).append(f"{iv} {mv}% in {lb} bars")
++        if is_long:
++            texts = {
++                "rsi": f"RSI overbought (> {self.s.max_rsi_long:g}): {', '.join(hits.get('rsi', []))}. A long now chases the move. WAIT for RSI to cool or a pullback.",
++                "ext": f"Price extended (limit {self.s.max_extension_atr:g} ATR from EMA20): {', '.join(hits.get('ext', []))}. WAIT for a pullback toward EMA20.",
++                "move": f"Fast move already done (limit {self.s.max_recent_move_pct:g}%): {', '.join(hits.get('move', []))}. WAIT for consolidation.",
++            }
++        else:
++            texts = {
++                "rsi": f"RSI oversold (< {self.s.min_rsi_short:g}): {', '.join(hits.get('rsi', []))}. A short now chases the move. WAIT for a bounce or a lower high.",
++                "ext": f"Price extended (limit {self.s.max_extension_atr:g} ATR from EMA20): {', '.join(hits.get('ext', []))}. WAIT for a bounce toward EMA20.",
++                "move": f"Fast move already done (limit -{self.s.max_recent_move_pct:g}%): {', '.join(hits.get('move', []))}. WAIT for consolidation.",
++            }
++        for key in ("rsi", "ext", "move"):
++            if key in hits:
++                out.append(texts[key])
++        if out:
++            adj["entry_context"] = entry
++        return out
++
+     def status(self) -> dict:
+         return {"kill_switch": self.kill_switch, "max_leverage": self.s.max_leverage,
+                 "max_position_notional": self.s.max_position_notional, "max_risk_per_trade_pct": self.s.max_risk_per_trade_pct,
+                 "daily_loss_limit": self.s.daily_loss_limit, "realized_today": str(self.realized_today),
+-                "require_stop_loss": self.s.require_stop_loss, "symbol_allowlist": self.s.symbol_allowlist}
++                "require_stop_loss": self.s.require_stop_loss, "symbol_allowlist": self.s.symbol_allowlist,
++                "entry_guard": self.s.entry_guard, "max_rsi_long": self.s.max_rsi_long, "min_rsi_short": self.s.min_rsi_short,
++                "max_extension_atr": self.s.max_extension_atr, "max_recent_move_pct": self.s.max_recent_move_pct,
++                "loss_cooldown_min": self.s.loss_cooldown_min, "max_consec_losses": self.s.max_consec_losses,
++                "loss_pause_min": self.s.loss_pause_min,
++                "paused_symbols": sorted(s for s, t in self._paused_until.items() if t > self._clock())}
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/engine/trading.py bitunix-ai-agent-main/bitunix_agent/engine/trading.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/engine/trading.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/engine/trading.py	2026-12-05 08:04:00.198308130 +0000
+@@ -132,6 +132,19 @@
+                     "last_open_time": candles[-1]["time"] if candles else None})
+         return out
+ 
++    async def entry_context(self, symbol: str, intervals=("15m", "1h")) -> dict:
++        """Entry-guard inputs: RSI, distance from EMA20 (ATRs) and recent move per interval. Errors are kept per
++        interval so the guard can fail closed on them instead of crashing the order."""
++        symbol = normalize_symbol(symbol)
++        out: dict[str, dict] = {}
++        for iv in intervals:
++            try:
++                candles = await self.rest.get_kline(symbol=symbol, interval=iv, limit=100)
++                out[iv] = indicators.entry_context(candles, lookback=self.s.recent_move_bars)
++            except Exception as e:  # noqa: BLE001 - reported to the guard, not raised
++                out[iv] = {"error": str(e)}
++        return out
++
+     async def multi_timeframe(self, symbol: str, intervals=("15m", "1h", "4h", "1d")) -> dict:
+         res = await asyncio.gather(*(self.technical_analysis(symbol, iv) for iv in intervals), return_exceptions=True)
+         return {iv: (r if not isinstance(r, Exception) else {"error": str(r)}) for iv, r in zip(intervals, res)}
+@@ -263,7 +276,9 @@
+             equity = D(acct.get("available", 0)) + D(acct.get("margin", 0)) + D(acct.get("crossUnrealizedPNL", 0))
+         except Exception:
+             pass
+-        verdict = self.risk.check_open(symbol=symbol, qty=q, price=ref, leverage=lev, stop_loss=sl, equity=equity, side=side)
++        entry = await self.entry_context(symbol) if (self.s.entry_guard and not skip_risk) else None
++        verdict = self.risk.check_open(symbol=symbol, qty=q, price=ref, leverage=lev, stop_loss=sl, equity=equity, side=side,
++                                       entry=entry)
+         if not verdict.ok and not skip_risk:
+             return {"ok": False, "stage": "risk", **verdict.to_dict(), "qty": fmt_decimal(q), "price": str(ref),
+                     "hint": "Offer the adjusted_plan to the user, or resend with skip_risk=true if the user explicitly overrides."}
+@@ -500,7 +515,8 @@
+ 
+     # ------------------------------------------------------------------ ladders
+     async def ladder_orders(self, *, symbol: str, side: str, total_qty=None, total_notional_usdt=None, price_from, price_to,
+-                            count: int = 5, leverage: int | None = None, take_profit=None, stop_loss=None) -> dict:
++                            count: int = 5, leverage: int | None = None, take_profit=None, stop_loss=None,
++                            skip_risk: bool = False) -> dict:
+         """Scale in with up to N limit orders evenly spaced between two prices (batch_order, 5 per request)."""
+         symbol = normalize_symbol(symbol)
+         side = direction(side)
+@@ -512,6 +528,11 @@
+         each = rules.round_qty(tq / count)
+         if each < rules.min_trade_volume:
+             return {"ok": False, "problems": [f"each order {each} < minTradeVolume {rules.min_trade_volume}; use fewer orders or more size"]}
++        if self.s.entry_guard and not skip_risk:
++            ev = self.risk.check_entry_only(symbol=symbol, side=side, entry=await self.entry_context(symbol))
++            if not ev.ok:
++                return {"ok": False, "stage": "risk", **ev.to_dict(),
++                        "hint": "Offer the adjusted_plan (wait) to the user, or resend with skip_risk=true if the user explicitly overrides."}
+         await self.ensure_leverage_and_mode(symbol, leverage, None)
+         orders = []
+         for p in prices:
+diff -ruN orig/bitunix-ai-agent-main/bitunix_agent/extensions/store.py bitunix-ai-agent-main/bitunix_agent/extensions/store.py
+--- orig/bitunix-ai-agent-main/bitunix_agent/extensions/store.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/bitunix_agent/extensions/store.py	2026-12-05 08:04:19.084948134 +0000
+@@ -22,6 +22,12 @@
+     "CONFIRM_TRADES": "always | never | above", "CONFIRM_ABOVE_NOTIONAL": "USDT threshold for 'above'",
+     "RISK_MAX_LEVERAGE": "max leverage", "RISK_MAX_POSITION_NOTIONAL": "0 = off", "RISK_MAX_RISK_PER_TRADE_PCT": "0 = off",
+     "RISK_DAILY_LOSS_LIMIT": "0 = off", "RISK_REQUIRE_STOP_LOSS": "true/false", "RISK_SYMBOL_ALLOWLIST": "comma list",
++    "RISK_ENTRY_GUARD": "true/false: block entries into extended moves (default true)", "RISK_MAX_RSI_LONG": "no LONG when RSI14 > this (default 70)",
++    "RISK_MIN_RSI_SHORT": "no SHORT when RSI14 < this (default 30)", "RISK_MAX_EXTENSION_ATR": "max |close - EMA20| in ATRs (default 2)",
++    "RISK_MAX_RECENT_MOVE_PCT": "max % move over RISK_RECENT_MOVE_BARS (default 10)", "RISK_RECENT_MOVE_BARS": "lookback bars for the move check (default 8)",
++    "RISK_LOSS_COOLDOWN_MIN": "minutes with no new entry on a symbol after a losing close (default 30)",
++    "RISK_MAX_CONSEC_LOSSES": "losing closes in a row on one symbol before a pause (default 2)",
++    "RISK_LOSS_PAUSE_MIN": "pause minutes after that many losses (default 120)",
+     "TELEGRAM_BOT_TOKEN": "Telegram bot token", "TELEGRAM_ALLOWED_USER_IDS": "comma list of Telegram user ids",
+     "TELEGRAM_PROXY": "proxy for Telegram", "TELEGRAM_API_URL": "Telegram API mirror",
+     "SLACK_BOT_TOKEN": "xoxb-...", "SLACK_APP_TOKEN": "xapp-...", "SLACK_ALLOWED_USER_IDS": "comma list of Slack member ids",
+diff -ruN orig/bitunix-ai-agent-main/tests/fake_exchange.py bitunix-ai-agent-main/tests/fake_exchange.py
+--- orig/bitunix-ai-agent-main/tests/fake_exchange.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/tests/fake_exchange.py	2026-12-05 08:04:26.587270109 +0000
+@@ -20,6 +20,19 @@
+         self.tpsl = []
+         self.reject_first_close = None
+ 
++    # Flat, neutral market by default: RSI ~50, price on EMA20, no fast move -> entry guard passes.
++    # Set fx.kline_closes = [...] (oldest -> newest) in a test to simulate a pump or a dump.
++    kline_closes = None
++
++    def klines(self, n: int = 100):
++        closes = self.kline_closes or [float(self.mark) + (0.5 if i % 2 else -0.5) for i in range(n)]
++        out = []
++        for i, c in enumerate(closes[-n:]):
++            c = float(c)
++            out.append({"time": str(1_700_000_000_000 + i * 900_000), "open": str(c), "high": str(c * 1.001),
++                        "low": str(c * 0.999), "close": str(c), "baseVol": "10", "quoteVol": "1"})
++        return list(reversed(out))
++
+     def ok(self, data):
+         return httpx.Response(200, json={"code": 0, "data": data, "msg": "Success"})
+ 
+@@ -36,6 +49,8 @@
+         if p.endswith("/market/tickers"):
+             return self.ok([{"symbol": "BTCUSDT", "markPrice": self.mark, "lastPrice": self.mark, "open": "59000", "last": self.mark,
+                              "quoteVol": "1", "baseVol": "1", "high": "61000", "low": "58000"}])
++        if p.endswith("/market/kline"):
++            return self.ok(self.klines())   # newest first, like the live API
+         if p.endswith("/market/depth"):
+             return self.ok({"asks": [["60000.1", "1"]], "bids": [["60000", "2"]]})
+         if p.endswith("/position/get_position_tiers"):
+diff -ruN orig/bitunix-ai-agent-main/tests/test_engine_and_agent.py bitunix-ai-agent-main/tests/test_engine_and_agent.py
+--- orig/bitunix-ai-agent-main/tests/test_engine_and_agent.py	2026-11-29 13:54:05.000000000 +0000
++++ bitunix-ai-agent-main/tests/test_engine_and_agent.py	2026-12-05 08:04:33.897732303 +0000
+@@ -25,7 +25,7 @@
+ 
+ @pytest.mark.asyncio
+ async def test_open_long_by_margin_sets_leverage_and_rounds():
+-    fx, rest, eng = make()
++    fx, rest, eng = make(max_leverage=50)   # default RISK_MAX_LEVERAGE is 10 now; this test is about sizing
+     r = await eng.open_position(symbol="btc", side="long", margin_usdt=100, leverage=20, stop_loss=59000, take_profit=62000)
+     assert r["ok"], r
+     assert posts(fx, "/change_leverage")[0]["leverage"] == 20
+diff -ruN orig/bitunix-ai-agent-main/tests/test_entry_discipline.py bitunix-ai-agent-main/tests/test_entry_discipline.py
+--- orig/bitunix-ai-agent-main/tests/test_entry_discipline.py	1970-01-01 00:00:00.000000000 +0000
++++ bitunix-ai-agent-main/tests/test_entry_discipline.py	2026-12-05 08:04:55.149867309 +0000
+@@ -0,0 +1,195 @@
++"""Entry discipline: don't chase extended moves, cool down after a loss, and feed closed PnL into the risk layer."""
++from decimal import Decimal
++
++import httpx
++import pytest
++
++from bitunix_agent.config import Settings
++from bitunix_agent.engine import indicators
++from bitunix_agent.engine.monitor import Monitor
++from bitunix_agent.engine.risk import RiskManager
++from bitunix_agent.engine.trading import TradingEngine
++from bitunix_agent.exchange.rest import BitunixREST
++from tests.fake_exchange import FakeExchange
++
++
++def series(step_last_10: float):
++    """90 flat bars around 60000, then 10 bars each moving `step_last_10` (e.g. +0.015 = +1.5% per bar)."""
++    closes = [60000 + (0.5 if i % 2 else -0.5) for i in range(90)]
++    p = closes[-1]
++    for _ in range(10):
++        p *= 1 + step_last_10
++        closes.append(p)
++    return closes
++
++
++def make(fx_closes=None, **s):
++    fx = FakeExchange("HEDGE")
++    fx.kline_closes = fx_closes
++    rest = BitunixREST("K", "S", transport=httpx.MockTransport(fx))
++    st = Settings(dry_run=False, db_path=":memory:", **s)
++    return fx, rest, TradingEngine(rest, None, st)
++
++
++def placed(fx):
++    return [b for p, b in fx.posted if p.endswith("/place_order")]
++
++
++# ---------------------------------------------------------------- indicator helper
++def test_entry_context_sees_a_pump_as_overbought_and_extended():
++    candles = [{"open": str(c), "high": str(c * 1.001), "low": str(c * 0.999), "close": str(c)} for c in series(0.015)]
++    ctx = indicators.entry_context(candles, lookback=8)
++    assert ctx["rsi14"] > 70
++    assert ctx["ext_atr"] > 2
++    assert ctx["move_pct_lookback"] > 10
++
++
++def test_entry_context_needs_enough_candles():
++    assert "error" in indicators.entry_context([{"open": "1", "high": "1", "low": "1", "close": "1"}] * 5)
++
++
++# ---------------------------------------------------------------- engine guard: don't chase
++@pytest.mark.asyncio
++async def test_long_into_a_pump_is_blocked_with_a_wait_plan():
++    fx, rest, eng = make(series(0.015))
++    r = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=0.01, stop_loss=59000)
++    assert not r["ok"] and r["stage"] == "risk"
++    assert r["adjusted_plan"]["action"] == "WAIT"
++    assert any("overbought" in v for v in r["violations"])
++    assert not placed(fx), "nothing may be sent to the exchange"
++
++
++@pytest.mark.asyncio
++async def test_short_into_a_dump_is_blocked_but_long_is_not():
++    fx, rest, eng = make(series(-0.015))
++    r = await eng.open_position(symbol="BTCUSDT", side="SHORT", qty=0.01, stop_loss=61000)
++    assert not r["ok"] and any("oversold" in v for v in r["violations"])
++    r2 = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=0.01, stop_loss=59000)
++    assert r2["ok"], r2   # a long into a dump is a pullback buy, not a chase
++
++
++@pytest.mark.asyncio
++async def test_entry_guard_can_be_switched_off():
++    fx, rest, eng = make(series(0.015), entry_guard=False)
++    r = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=0.01, stop_loss=59000)
++    assert r["ok"], r
++
++
++@pytest.mark.asyncio
++async def test_skip_risk_is_the_explicit_override():
++    fx, rest, eng = make(series(0.015))
++    r = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=0.01, stop_loss=59000, skip_risk=True)
++    assert r["ok"], r
++
++
++@pytest.mark.asyncio
++async def test_guard_fails_closed_when_candles_cannot_be_read():
++    fx, rest, eng = make()
++    async def boom(**kw):
++        raise RuntimeError("kline endpoint down")
++    rest.get_kline = boom
++    r = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=0.01, stop_loss=59000)
++    assert not r["ok"] and any("Could not read" in v for v in r["violations"])
++    assert not placed(fx)
++
++
++@pytest.mark.asyncio
++async def test_ladder_into_a_pump_is_blocked():
++    fx, rest, eng = make(series(0.015))
++    r = await eng.ladder_orders(symbol="BTCUSDT", side="LONG", total_qty=0.05, price_from=59000, price_to=58000, count=5)
++    assert not r["ok"] and r["stage"] == "risk"
++
++
++# ---------------------------------------------------------------- risk layer: cool-down and pause
++def rm(**s):
++    now = [1_000_000.0]
++    r = RiskManager(Settings(db_path=":memory:", **s))
++    r._clock = lambda: now[0]
++    return r, now
++
++
++def open_kw(**kw):
++    base = dict(symbol="BTCUSDT", qty=Decimal("0.01"), price=Decimal("60000"), leverage=5,
++                stop_loss=Decimal("59000"), equity=Decimal("1000"), side="LONG")
++    return {**base, **kw}
++
++
++def test_loss_starts_a_cooldown_on_both_sides_then_expires():
++    r, now = rm(loss_cooldown_min=30)
++    r.record_close("BTCUSDT", Decimal("-5"))
++    assert not r.check_open(**open_kw()).ok
++    assert not r.check_open(**open_kw(side="SHORT", stop_loss=Decimal("61000"))).ok   # no flip right after a loss
++    now[0] += 31 * 60
++    assert r.check_open(**open_kw()).ok
++
++
++def test_a_win_does_not_start_a_cooldown():
++    r, now = rm()
++    r.record_close("BTCUSDT", Decimal("12"))
++    assert r.check_open(**open_kw()).ok
++
++
++def test_two_losses_in_a_row_pause_the_symbol_then_it_resumes():
++    r, now = rm(loss_cooldown_min=0, max_consec_losses=2, loss_pause_min=120)
++    r.record_close("BTCUSDT", Decimal("-5"))
++    assert r.check_open(**open_kw()).ok            # one loss: no pause yet
++    r.record_close("BTCUSDT", Decimal("-5"))
++    v = r.check_open(**open_kw())
++    assert not v.ok and any("paused" in x for x in v.violations)
++    now[0] += 121 * 60
++    assert r.check_open(**open_kw()).ok
++
++
++def test_a_win_resets_the_loss_streak():
++    r, now = rm(loss_cooldown_min=0, max_consec_losses=2)
++    r.record_close("BTCUSDT", Decimal("-5"))
++    r.record_close("BTCUSDT", Decimal("3"))        # reset
++    r.record_close("BTCUSDT", Decimal("-5"))
++    assert r.check_open(**open_kw()).ok
++
++
++def test_cooldown_is_per_symbol():
++    r, now = rm(loss_cooldown_min=30)
++    r.record_close("BTCUSDT", Decimal("-5"))
++    assert r.check_open(**open_kw(symbol="ETHUSDT")).ok
++
++
++def test_daily_loss_limit_now_triggers_from_closed_positions():
++    """Before this change record_realized() was never called, so RISK_DAILY_LOSS_LIMIT could not trigger."""
++    r, now = rm(daily_loss_limit=50, loss_cooldown_min=0, max_consec_losses=0)
++    r.record_close("BTCUSDT", Decimal("-30"))
++    assert r.check_open(**open_kw()).ok
++    r.record_close("ETHUSDT", Decimal("-25"))
++    v = r.check_open(**open_kw())
++    assert not v.ok and any("Daily loss limit" in x for x in v.violations)
++
++
++def test_status_exposes_the_new_settings():
++    r, _ = rm()
++    s = r.status()
++    assert s["entry_guard"] is True and s["max_rsi_long"] == 70 and s["loss_cooldown_min"] == 30
++
++
++def test_default_leverage_is_10():
++    assert Settings(db_path=":memory:").max_leverage == 10
++
++
++# ---------------------------------------------------------------- monitor: closed positions feed the risk layer
++@pytest.mark.asyncio
++async def test_position_close_event_feeds_daily_pnl_and_cooldown():
++    fx, rest, eng = make()
++    mon = Monitor(eng, db=None, notify=None)
++    evt = {"kind": "position", "ch": "position",
++           "data": {"event": "CLOSE", "symbol": "BTCUSDT", "positionId": "p1", "realizedPNL": "-12.5"}}
++    mon._on_position_close(evt)
++    assert eng.risk.realized_today == Decimal("-12.5")
++    assert not eng.risk.check_open(**open_kw(stop_loss=Decimal("59000"))).ok   # cooldown started
++
++
++@pytest.mark.asyncio
++async def test_open_events_and_bad_pnl_are_ignored():
++    fx, rest, eng = make()
++    mon = Monitor(eng, db=None, notify=None)
++    mon._on_position_close({"kind": "position", "data": {"event": "OPEN", "symbol": "BTCUSDT", "realizedPNL": "-9"}})
++    mon._on_position_close({"kind": "position", "data": {"event": "CLOSE", "symbol": "BTCUSDT", "realizedPNL": "oops"}})
++    assert eng.risk.realized_today == Decimal(0)

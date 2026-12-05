@@ -10,6 +10,7 @@ POST /v1/confirm/{id}         confirm a pending action
 GET  /v1/alerts | /v1/tasks | /v1/journal
 WS   /v1/stream?token=...     live push: notifications, order/position/tpsl/balance events, tickers
 GET  /health                  status (no token)
+POST /mcp/{MCP_TOKEN}         remote MCP server (Streamable HTTP) with every tool: all REST endpoints, WS, trading
 GET  /v1/models               OpenAI-compatible: lists the "j-rock" model
 POST /v1/chat/completions     OpenAI-compatible chat: any app that takes an OpenAI base URL + key
                               (e.g. Agent Trader) can use J-Rock as its brain. Key = API_TOKEN.
@@ -29,6 +30,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..agent.tools import ToolContext
+from .mcp_http import build_mcp_endpoint
 
 log = logging.getLogger("bitunix.api")
 
@@ -188,6 +190,7 @@ def build_app(agent) -> Starlette:
         finally:
             clients.discard(ws)
 
+    mcp = build_mcp_endpoint(agent)
     routes = [
         Route("/", health),
         Route("/health", health),
@@ -204,5 +207,8 @@ def build_app(agent) -> Starlette:
         Route("/v1/tasks", guarded(tasks)),
         Route("/v1/journal", guarded(journal)),
         WebSocketRoute("/v1/stream", stream),
+        Route("/mcp", mcp, methods=["GET", "POST", "DELETE"]),
+        Route("/mcp/", mcp, methods=["GET", "POST", "DELETE"]),
+        Route("/mcp/{token}", mcp, methods=["GET", "POST", "DELETE"]),
     ]
     return Starlette(routes=routes)

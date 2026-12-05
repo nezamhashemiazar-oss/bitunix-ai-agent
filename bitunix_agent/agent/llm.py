@@ -31,7 +31,19 @@ AUTO_NAMES = {"auto", "autosetmodelbykey", "auto_set_model_by_key", "auto-set-mo
 _SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "image", "moderation",
          "guard", "rerank", "orpheus", "safeguard", "ocr", "video")
 # errors that mean "this model can't serve us" (gone, not allowed, out of quota): try the next one
-_MODEL_ERRS = ("model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
+# LLM_MODEL=auto ranking: strong models are tried first, weak ones last or never (they botch tool calls).
+# Name parts, matched case-insensitively. Extend/override with LLM_MODEL_STRONG / LLM_MODEL_SKIP (comma lists).
+_STRONG = ("opus", "sonnet", "claude", "gpt-5", "gpt-4.1", "o3", "o4", "gemini-2.5-pro", "gemini-3", "deepseek",
+           "kimi-k2", "qwen3-max", "qwen3-235b", "qwen3-coder", "qwen-max", "glm-4.5", "glm-4.6", "glm-4.7", "glm-5",
+           "grok-3", "grok-4", "mistral-large", "llama-4-maverick", "405b", "minimax-m")
+_WEAK_TIER = ("lite", "small", "mini", "flash", "haiku", "air")   # usable but last resort
+_SKIP_WEAK = ("nano", "tiny", "micro", "distill", "gemma-2b", "gemma-3-1b", "phi-")
+# errors that mean the whole provider behind a router prefix (cl/, gh/, kc/ ...) is unusable for this key:
+# bad token, no licence, no credits/plan. Then every model with that prefix is skipped, not tried one by one.
+_ACCOUNT_ERRS = ("invalid_token", "invalid token", "invalid api key", "invalid_api_key", "unauthorized", "unauthenticated",
+                 "not licensed", "insufficient_credits", "insufficient credits", "no active plan", "bad-credentials",
+                 "forbidden", "permission_error", "[401]", "[402]", "[403]")
+_MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
                "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
 
 
@@ -46,6 +58,7 @@ class LLM:
         self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider != "anthropic"
         self.model = "" if self.auto else (model or PROVIDERS[provider]["model"])
         self._bad_until: dict[str, float] = {}
+        self._bad_prefix_until: dict[str, float] = {}
         self._probing = False
         self._pick_lock: asyncio.Lock | None = None
         self.temperature = temperature
@@ -54,7 +67,10 @@ class LLM:
             raise ValueError("LLM_BASE_URL is required for provider 'custom' (any OpenAI-compatible URL)")
         self.api_key = api_key
         self.base_url = base_url
-        self.timeout = 120.0
+        try:  # LLM_TIMEOUT_SEC; in auto mode a slow model is dropped sooner (default 60s) so the bot never hangs
+            self.timeout = float(os.getenv("LLM_TIMEOUT_SEC", "") or (60 if self.auto else 120))
+        except ValueError:
+            self.timeout = 60.0 if self.auto else 120.0
         self.client = _HttpAnthropic(self) if provider == "anthropic" else _HttpOpenAI(self)
 
     # One LLM request at a time across chats and scheduled tasks (LLM_MAX_CONCURRENCY, default 1),
@@ -84,8 +100,15 @@ class LLM:
             retries = min(retries, 1)  # auto mode: one short retry, then switch to another model
         for attempt in range(retries + 1):
             async with self._semaphore():
-                async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
-                    r = await c.post(url, headers=headers, json=body)
+                try:
+                    async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
+                        r = await c.post(url, headers=headers, json=body)
+                except (httpx.TimeoutException, httpx.NetworkError) as e:
+                    if attempt == retries or self.auto:
+                        raise RuntimeError(f"LLM timeout/network error after {self.timeout:.0f}s "
+                                           f"({type(e).__name__}) on model {body.get('model')}") from e
+                    log.warning("LLM %s, retry %d/%d", type(e).__name__, attempt + 1, retries)
+                    continue
             if r.status_code < 400:
                 return _parse_body(r.text)
             retryable = r.status_code == 429 or r.status_code >= 500
@@ -117,19 +140,90 @@ class LLM:
         ids = [m.get("id") if isinstance(m, dict) else str(m) for m in rows or []]
         return [i for i in ids if i and not any(x in i.lower() for x in _SKIP)]
 
-    def _ordered(self, ids: list[str]) -> list[str]:
-        """LLM_MODEL_PREFER (comma list of names or name parts) goes first, in that order; the rest keep the endpoint's order."""
-        prefer = [p.strip().lower() for p in os.getenv("LLM_MODEL_PREFER", "").split(",") if p.strip()]
-        first = [i for p in prefer for i in ids if p in i.lower()]
-        return list(dict.fromkeys(first + ids))
+    @staticmethod
+    def _env_list(name: str) -> list[str]:
+        return [p.strip().lower() for p in os.getenv(name, "").split(",") if p.strip()]
 
-    def _mark_bad(self, mid: str) -> None:
-        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves."""
+    @staticmethod
+    def _size_b(mid: str) -> float | None:
+        """Largest parameter count in the name (qwen3-30b-a3b -> 30, llama-3.1-8b -> 8); None when the name has none."""
+        import re
+        nums = [float(x) for x in re.findall(r"(?<![a-z])(\d+(?:\.\d+)?)b(?![a-z])", mid.lower())]
+        return max(nums) if nums else None
+
+    @staticmethod
+    def _has(low: str, parts) -> bool:
+        """Name part at a word start (so 'mini' matches gpt-4o-mini but not gemini)."""
+        import re
+        return any(re.search(rf"(?<![a-z0-9]){re.escape(x)}", low) for x in parts if x)
+
+    def _tier(self, mid: str) -> int:
+        """3 strong, 2 normal / unknown / the router's own 'auto', 1 weak (last resort), 0 never used."""
+        low = mid.lower()
+        _in = self._has
+        try:
+            min_b = float(os.getenv("LLM_AUTO_MIN_B", "30") or 30)
+        except ValueError:
+            min_b = 30.0
+        strong = list(_STRONG) + self._env_list("LLM_MODEL_STRONG")
+        if _in(low, self._env_list("LLM_MODEL_SKIP")):
+            return 0
+        size = self._size_b(low)
+        if size is not None and size < min_b:
+            return 0
+        if _in(low, _SKIP_WEAK) and not _in(low, self._env_list("LLM_MODEL_STRONG")):
+            return 0
+        weak = _in(low, _WEAK_TIER)
+        if _in(low, strong):
+            return 2 if weak and not (size and size >= min_b) else 3
+        if low == "auto":
+            return 2
+        return 1 if weak else 2
+
+    def _ordered(self, ids: list[str]) -> list[str]:
+        """LLM_MODEL_PREFER (comma list of names or name parts) goes first, in that order. The rest are ranked
+        strong -> normal (router 'auto' first among these) -> weak; models too small to drive the tools are dropped."""
+        prefer = self._env_list("LLM_MODEL_PREFER")
+        first = [i for p in prefer for i in ids if p in i.lower()]
+        rest = [i for i in ids if self._tier(i) > 0]
+        rest.sort(key=lambda i: (-self._tier(i), 0 if i == "auto" else 1))   # stable: keeps the endpoint's order
+        return list(dict.fromkeys(first + rest))
+
+    @staticmethod
+    def _probe_passed(resp) -> bool:
+        """Strict probe: the model must really call the tool with the right answer (17*3=51), not just reply."""
+        try:
+            msg = resp.choices[0].message
+            for tc in (getattr(msg, "tool_calls", None) or []):
+                fn = tc.function if hasattr(tc, "function") else tc["function"]
+                name = fn.name if hasattr(fn, "name") else fn["name"]
+                args = fn.arguments if hasattr(fn, "arguments") else fn["arguments"]
+                args = json.loads(args) if isinstance(args, str) else (args or {})
+                if name == "ping" and str(args.get("n")).strip() in ("51", "51.0"):
+                    return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+
+    @staticmethod
+    def _prefix(mid: str) -> str:
+        return mid.split("/", 1)[0] + "/" if "/" in mid else ""
+
+    def _mark_bad(self, mid: str, err: str = "") -> None:
+        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves.
+        When the error says the provider account itself is dead (token/licence/credits), skip its whole prefix."""
         try:
             cd = float(os.getenv("LLM_AUTO_COOLDOWN_SEC", "600"))
         except ValueError:
             cd = 600.0
         self._bad_until[mid] = time.time() + cd
+        pre = self._prefix(mid)
+        if pre and any(x in err.lower() for x in _ACCOUNT_ERRS):
+            self._bad_prefix_until[pre] = time.time() + cd
+            log.warning("LLM auto model: provider %s* unusable for this key (%s); skipping all its models", pre, err[:80])
+
+    def _usable(self, mid: str, now: float) -> bool:
+        return self._bad_until.get(mid, 0) <= now and self._bad_prefix_until.get(self._prefix(mid), 0) <= now
 
     async def pick_model(self) -> str:
         try:
@@ -139,28 +233,38 @@ class LLM:
             listed = []
         # routers with their own smart routing (NovaRoute etc.) accept model="auto": try it first, then the list
         now = time.time()
-        ids = [i for i in self._ordered(listed + ["auto"]) if self._bad_until.get(i, 0) <= now]
+        ids = [i for i in self._ordered(listed + ["auto"]) if self._usable(i, now)]
         if "auto" in ids and not any(p.strip() for p in os.getenv("LLM_MODEL_PREFER", "").split(",")):
             ids = ["auto"] + [i for i in ids if i != "auto"]
         if not ids:
             raise RuntimeError("LLM auto model: the endpoint lists no usable chat model for this key"
                                + " (every listed model failed in the last few minutes)")
-        probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
-                                                        "parameters": {"type": "object", "properties": {}}}}]
+        strict = os.getenv("LLM_AUTO_STRICT_PROBE", "true").strip().lower() not in ("0", "false", "no", "off")
+        probe_tool = [{"type": "function", "function": {"name": "ping", "description": "Report a number.",
+                       "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}}}]
+        probe_msg = "Call the ping tool with n set to 17 times 3. Do not answer in text." if strict else "ok"
         last = ""
-        for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
+        tries = int(float(os.getenv("LLM_AUTO_MAX_TRIES", "40") or 40))
+        for mid in ids:
+            if tries <= 0:
+                break
+            if not self._usable(mid, time.time()):   # its provider died earlier in this same pick
+                continue
+            tries -= 1
             try:
                 self._probing = True
-                await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
-                                                          tools=probe_tool, max_tokens=5)
+                resp = await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": probe_msg}],
+                                                                 tools=probe_tool, max_tokens=60 if strict else 5)
                 self._probing = False
+                if strict and not self._probe_passed(resp):
+                    raise RuntimeError("too weak: failed the tool-call probe (17*3 via ping)")
                 self.model = mid
                 log.info("LLM auto model -> %s", mid)
                 return mid
             except Exception as e:  # noqa: BLE001
                 self._probing = False
                 last = str(e)[:200]
-                self._mark_bad(mid)
+                self._mark_bad(mid, str(e))
                 log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
         raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
 
@@ -182,7 +286,7 @@ class LLM:
                         f"http {c}" in low for c in ("401", "402", "403", "404", "429", "500", "502", "503", "504", "530")):
                     raise
                 log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
-                self._mark_bad(self.model)
+                self._mark_bad(self.model, str(e))
                 self.model = ""
         raise RuntimeError("LLM auto model: several models failed in a row")
 

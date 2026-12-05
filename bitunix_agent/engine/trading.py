@@ -11,6 +11,8 @@ Knows the rules the docs spread across pages, so the agent does not have to:
 """
 from __future__ import annotations
 
+import os
+
 import asyncio
 import logging
 from decimal import Decimal
@@ -227,6 +229,29 @@ class TradingEngine:
                     p.append(f"SHORT stop-loss {sl} must be below liquidation price {liq} (30024)")
         return p
 
+    @staticmethod
+    def sl_inside_liq(side: str, sl, liq, ref) -> tuple[Decimal | None, str | None]:
+        """A stop-loss at or beyond the liquidation price never fires: the position is liquidated first.
+        Pull it inside: RISK_SL_LIQ_BUFFER (default 0.15) = share of the entry-to-liquidation distance kept
+        between the SL and liquidation. Returns (new_sl or None, note)."""
+        if sl is None or liq in (None, "", "0", 0) or ref in (None, 0):
+            return None, None
+        sl, liq, ref = D(sl), D(liq), D(ref)
+        if liq <= 0:
+            return None, None
+        try:
+            buf = D(str(float(os.getenv("RISK_SL_LIQ_BUFFER", "0.15") or 0.15)))
+        except ValueError:
+            buf = D("0.15")
+        buf = min(max(buf, D("0.01")), D("0.9"))
+        if side == "LONG" and liq < ref and sl <= liq:
+            new = liq + (ref - liq) * buf
+        elif side == "SHORT" and liq > ref and sl >= liq:
+            new = liq - (liq - ref) * buf
+        else:
+            return None, None
+        return new, f"stop-loss {sl} was at/beyond liquidation {liq} (would never trigger)"
+
     # ------------------------------------------------------------------ open
     async def open_position(self, *, symbol: str, side: str, order_type: str = "MARKET", price=None, qty=None,
                             notional_usdt=None, margin_usdt=None, risk_usdt=None, risk_pct=None, leverage: int | None = None,
@@ -257,6 +282,19 @@ class TradingEngine:
             return {"ok": False, "stage": "preflight", "problems": problems, "mark_price": str(mark), "qty": fmt_decimal(q), "sizing": how,
                     "hint": "Adjust the listed values (or ask me to) and resend."}
         lev = leverage or int((await self.rest.get_leverage_margin_mode(symbol=symbol, marginCoin=self.s.margin_coin)).get("leverage") or rules.default_leverage)
+        sl_note = None
+        try:
+            sl_cap = float(os.getenv("RISK_MAX_SL_ROI", "0") or 0)
+        except ValueError:
+            sl_cap = 0.0
+        if sl is not None and sl_cap > 0 and lev and ref:
+            roi_at_sl = abs(ref - sl) / ref * 100 * lev
+            if roi_at_sl > D(str(sl_cap)):
+                dist = ref * D(str(sl_cap)) / 100 / lev
+                new_sl = rules.round_price(ref - dist if side == "LONG" else ref + dist)
+                sl_note = (f"stop-loss {sl} would lose {roi_at_sl:.0f}% of margin at {lev}x; moved to {new_sl} "
+                           f"(RISK_MAX_SL_ROI={sl_cap:g}%)")
+                sl = new_sl
         equity = None
         try:
             acct = await self.account()
@@ -289,10 +327,40 @@ class TradingEngine:
             results = []
             for i in range(0, len(chunks), 5):
                 results.append(await self.rest.batch_order(symbol=symbol, orderList=[{"qty": c, **base} for c in chunks[i:i + 5]]))
+        if sl is not None and order_type == "MARKET":
+            for _ in range(4):
+                await asyncio.sleep(0.6)
+                try:
+                    pos = await self.find_position(symbol, side)
+                except Exception:
+                    pos = None
+                if pos and pos.get("liqPrice") not in (None, "", "0", 0):
+                    entry = D(pos.get("avgOpenPrice") or ref)
+                    new_sl, why = self.sl_inside_liq(side, sl, pos.get("liqPrice"), entry)
+                    if new_sl is not None:
+                        new_sl = rules.round_price(new_sl)
+                        try:
+                            # The SL attached to the order lives as its own TP/SL order (with slQty): modify THAT one,
+                            # so the position never ends up with two stop-losses.
+                            attached = [o for o in (await self.rest.get_pending_tpsl_orders(
+                                symbol=symbol, positionId=pos["positionId"]) or []) if o.get("slPrice") not in (None, "", "0", 0)]
+                            if attached:
+                                for o in attached:
+                                    await self.rest.modify_tpsl_order(orderId=o["id"] if o.get("id") else o.get("orderId"),
+                                                                      slPrice=new_sl, slStopType=o.get("slStopType") or sl_stop_type,
+                                                                      **({"slQty": o["slQty"]} if o.get("slQty") else {}))
+                            else:
+                                await self.set_tpsl(symbol=symbol, position_id=pos["positionId"], stop_loss=new_sl,
+                                                    sl_stop_type=sl_stop_type)
+                            sl_note = ((sl_note + "; ") if sl_note else "") + f"{why}; moved to {new_sl}"
+                            sl = new_sl
+                        except Exception as e:
+                            sl_note = ((sl_note + "; ") if sl_note else "") + f"{why}; FAILED to move it: {e}"
+                    break
         return {"ok": True, "symbol": symbol, "direction": side, "qty": fmt_decimal(q), "sizing": how, "order_type": order_type,
                 "price": str(price) if price is not None else f"market (~{mark})", "leverage": lev, "take_profit": str(tp) if tp else None,
                 "stop_loss": str(sl) if sl else None, "chunks": [fmt_decimal(c) for c in chunks], "setup": setup, "result": results,
-                "warnings": verdict.warnings,
+                "warnings": verdict.warnings + ([sl_note] if sl_note else []),
                 "note": "Order accepted by the API; fills are confirmed on the order/position WebSocket channels."}
 
     # ------------------------------------------------------------------ close
@@ -353,6 +421,12 @@ class TradingEngine:
         mark = await self.mark_price(symbol)
         tp = rules.round_price(take_profit) if take_profit is not None else None
         sl = rules.round_price(stop_loss) if stop_loss is not None else None
+        liq_note = None
+        new_sl, why = self.sl_inside_liq(pos_direction(pos), sl, pos.get("liqPrice"), D(pos.get("avgOpenPrice") or mark))
+        if new_sl is not None:
+            new_sl = rules.round_price(new_sl)
+            liq_note = f"{why}; moved to {new_sl}"
+            sl = new_sl
         problems = self.check_tpsl(pos_direction(pos), mark, tp, sl, pos.get("liqPrice"))
         if problems:
             return {"ok": False, "stage": "preflight", "problems": problems, "mark_price": str(mark), "position": pos}
@@ -370,13 +444,13 @@ class TradingEngine:
             try:
                 if existing:
                     res = await self.rest.modify_position_tpsl_order(**args)
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
+                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res, **({"warning": liq_note} if liq_note else {})}
                 res = await self.rest.place_position_tpsl_order(**args)
-                return {"ok": True, "method": "place_position_tpsl_order", "result": res}
+                return {"ok": True, "method": "place_position_tpsl_order", "result": res, **({"warning": liq_note} if liq_note else {})}
             except BitunixAPIError as e:
                 if not existing and e.code in (10002, 30011, 40004):
                     res = await self.rest.modify_position_tpsl_order(**args)  # one position TP/SL per position: modify it
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
+                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res, **({"warning": liq_note} if liq_note else {})}
                 raise
         q = D(qty) if qty is not None else D(pos["qty"]) * D(percent if percent is not None else 100) / 100
         q = min(rules.round_qty(q), D(pos["qty"]))
@@ -390,7 +464,7 @@ class TradingEngine:
             if sl_order_type.upper() == "LIMIT":
                 args["slOrderPrice"] = rules.round_price(sl_order_price or sl)
         res = await self.rest.place_tpsl_order(**args)
-        return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res}
+        return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res, **({"warning": liq_note} if liq_note else {})}
 
     async def set_tp_ladder(self, *, symbol: str, prices, percents=None, side: str | None = None,
                             position_id: str | None = None, tp_stop_type: str = "MARK_PRICE", stop_loss=None,
