@@ -1,0 +1,5 @@
+[project]
+name = "bitunix-ai-agent"
+version = "1.0.0"
+description = "AI trading agent for Bitunix futures: every official endpoint, WebSocket channel and parameter, with Telegram, Slack and an HTTP API for Android."
+requires-python = ">=3.10"
