@@ -8,6 +8,9 @@ PAIR = {"symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "minTradeVolume": "
         "quotePrecision": 1, "maxLeverage": 200, "minLeverage": 1, "defaultLeverage": 10, "defaultMarginMode": "2",
         "priceProtectScope": "0.01", "symbolStatus": "OPEN", "isApiSupported": True, "maxFundingRate": "0.3", "minFundingRate": "-0.3"}
 
+# The live API sends explicit nulls (not missing keys) for these two offsets on some recently listed pairs.
+NULL_PAIR = {**PAIR, "symbol": "DAMDUSDT", "base": "DAMD", "minBuyPriceOffset": None, "maxSellPriceOffset": None}
+
 
 class FakeExchange:
     def __init__(self, position_mode="HEDGE", mark="60000"):
@@ -29,7 +32,7 @@ class FakeExchange:
         if req.method == "POST":
             self.posted.append((p, body))
         if p.endswith("/market/trading_pairs"):
-            return self.ok([PAIR])
+            return self.ok([PAIR, NULL_PAIR])
         if p.endswith("/market/funding_rate"):
             return self.ok({"symbol": "BTCUSDT", "markPrice": self.mark, "lastPrice": self.mark, "indexPrice": self.mark,
                             "fundingRate": "0.01", "fundingInterval": 8, "nextFundingTime": "1"})

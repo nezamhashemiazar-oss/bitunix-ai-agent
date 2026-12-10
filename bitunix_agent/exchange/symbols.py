@@ -11,6 +11,18 @@ def D(x: Any) -> Decimal:
     return Decimal(str(x))
 
 
+def _dec(v: Any, default: str = "0") -> Decimal:
+    """dict.get's default only covers a missing key; the API also sends explicit nulls for these fields."""
+    return D(default if v in (None, "") else v)
+
+
+def _int(v: Any, default: int) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class SymbolRules:
     symbol: str
@@ -45,17 +57,17 @@ class SymbolRules:
                 return None
         return cls(
             symbol=d["symbol"], base=d.get("base", ""), quote=d.get("quote", ""),
-            min_trade_volume=D(d.get("minTradeVolume", "0")),
-            min_buy_price_offset=D(d.get("minBuyPriceOffset", "0")),
-            max_sell_price_offset=D(d.get("maxSellPriceOffset", "0")),
-            max_limit_order_volume=D(d.get("maxLimitOrderVolume", "0")),
-            max_market_order_volume=D(d.get("maxMarketOrderVolume", "0")),
-            base_precision=int(d.get("basePrecision", 8)), quote_precision=int(d.get("quotePrecision", 8)),
-            max_leverage=int(d.get("maxLeverage", 1)), min_leverage=int(d.get("minLeverage", 1)),
-            default_leverage=int(d.get("defaultLeverage", 1)), default_margin_mode=str(d.get("defaultMarginMode", "")),
-            price_protect_scope=D(d.get("priceProtectScope", "0")), symbol_status=d.get("symbolStatus", "OPEN"),
+            min_trade_volume=_dec(d.get("minTradeVolume")),
+            min_buy_price_offset=_dec(d.get("minBuyPriceOffset")),
+            max_sell_price_offset=_dec(d.get("maxSellPriceOffset")),
+            max_limit_order_volume=_dec(d.get("maxLimitOrderVolume")),
+            max_market_order_volume=_dec(d.get("maxMarketOrderVolume")),
+            base_precision=_int(d.get("basePrecision"), 8), quote_precision=_int(d.get("quotePrecision"), 8),
+            max_leverage=_int(d.get("maxLeverage"), 1), min_leverage=_int(d.get("minLeverage"), 1),
+            default_leverage=_int(d.get("defaultLeverage"), 1), default_margin_mode=str(d.get("defaultMarginMode", "")),
+            price_protect_scope=_dec(d.get("priceProtectScope")), symbol_status=d.get("symbolStatus", "OPEN"),
             is_api_supported=bool(d.get("isApiSupported", True)),
-            max_funding_rate=D(d.get("maxFundingRate", "0")), min_funding_rate=D(d.get("minFundingRate", "0")),
+            max_funding_rate=_dec(d.get("maxFundingRate")), min_funding_rate=_dec(d.get("minFundingRate")),
             launch_time=opt_int(d.get("launchTime")), delist_time=opt_int(d.get("delistTime")), raw=d,
         )
 
