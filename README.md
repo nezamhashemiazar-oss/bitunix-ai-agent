@@ -66,6 +66,7 @@ Every failure comes back to the model as a structured error with the official me
 - `CONFIRM_TRADES=always|never|above` — the agent shows a ticket and waits for "yes" (`confirm_action`).
 - Kill switch, max leverage, max notional, max risk per trade, daily loss limit, stop-loss requirement, symbol allow list.
 - Every exchange action is journaled in SQLite (`trade_journal` tool, `/v1/journal`).
+- The brain must be able to call tools. `LLM_MODEL=auto` only accepts a model that answers with a real `tool_calls` response and skips chat-only ones; with no tool-capable model the agent refuses instead of inventing balances, positions or prices.
 - Telegram/Slack allow lists by user id; HTTP API protected by a bearer token.
 - POST requests are never blindly re-sent after a network error; every order carries a clientId so state can be checked.
 
@@ -148,7 +149,7 @@ survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (
 
 | Variable | Needed | What to put |
 |---|---|---|
-| `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL` (+ `LLM_BASE_URL` for `custom`) | yes | the brain |
+| `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL` (+ `LLM_BASE_URL` for `custom`) | yes | the brain. It must be able to emit `tool_calls` — `LLM_MODEL=auto` probes the gateway and skips chat-only models |
 | `BITUNIX_API_KEY`, `BITUNIX_SECRET_KEY` | for trading | Bitunix API keys (Futures permission) |
 | `DRY_RUN` | yes | `true` = simulate, `false` = real orders |
 | `TELEGRAM_BOT_TOKEN` | for Telegram | from @BotFather. Only ONE copy of the bot may run (stop Termux if Railway runs it) |
