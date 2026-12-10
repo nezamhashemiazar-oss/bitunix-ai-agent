@@ -161,9 +161,16 @@ class LLM:
         for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
             try:
                 self._probing = True
-                await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
-                                                          tools=probe_tool, max_tokens=5)
+                out = await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
+                                                                tools=probe_tool, max_tokens=5)
                 self._probing = False
+                if not _probe_called_a_tool(out):
+                    # 200 with plain text: the endpoint ignored `tools`. Such a model can chat but cannot run
+                    # the agent - no tool would ever execute, so it answers data questions from imagination.
+                    last = "answered without calling the probe tool (the endpoint ignores `tools`)"
+                    self._mark_bad(mid)
+                    log.warning("LLM auto model: %s %s; skipping", mid, last)
+                    continue
                 self.model = mid
                 log.info("LLM auto model -> %s", mid)
                 return mid
@@ -299,6 +306,18 @@ def _parse_body(text: str) -> dict:
     msg = {"role": "assistant", "content": content or None,
            "tool_calls": [calls[k] for k in sorted(calls)] or None}
     return {**base, "choices": [{"index": 0, "message": msg}]}
+
+
+def _probe_called_a_tool(out: Any) -> bool:
+    """The auto-model probe counts only if the model actually emits a function call.
+
+    A 200 that merely answers in text means the endpoint ignored the `tools` parameter, which makes
+    it unusable as this agent's brain: the tool loop never runs and the model invents the values.
+    """
+    for choice in getattr(out, "choices", None) or []:
+        if getattr(getattr(choice, "message", None), "tool_calls", None):
+            return True
+    return False
 
 
 def _ns(o):

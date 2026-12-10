@@ -1,9 +1,12 @@
 import asyncio
+import json
 
 import httpx
 
 from bitunix_agent.agent import llm as llm_mod
 from bitunix_agent.agent.llm import LLM
+
+PROBE_MAX_TOKENS = 5   # the auto-model probe sends this; a real call never does
 
 
 def _patch(monkeypatch, handler):
@@ -21,18 +24,71 @@ def _ok(model):
     return httpx.Response(200, json={"choices": [{"message": {"content": f"hi from {model}"}}]})
 
 
+def _text_only(model):
+    """A chat-only model: answers in prose and silently ignores the tools parameter.
+
+    Selecting one of these as the agent's brain is how the bot ended up inventing an
+    account balance: no tool ever ran, so the model filled the gap.
+    """
+    return httpx.Response(200, json={"choices": [{"message": {"content": f"I cannot call tools ({model})"}}]})
+
+
+def _tool_call(model):
+    return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+        {"id": "p1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]}}]})
+
+
+def _answered(model, req):
+    """Tool-capable model: it calls the probe tool, and answers normally on a real request."""
+    if json.loads(req.content).get("max_tokens") == PROBE_MAX_TOKENS:
+        return _tool_call(model)
+    return _ok(model)
+
+
 def test_auto_picks_first_working_model(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "text-embedding-3"}, {"id": "dead"}, {"id": "good"}, {"id": "other"}]})
-        import json
         m = json.loads(req.content)["model"]
-        return _ok(m) if m in ("good", "other") else httpx.Response(404, json={"error": {"code": "model_not_found"}})
+        return _answered(m, req) if m in ("good", "other") else httpx.Response(404, json={"error": {"code": "model_not_found"}})
     _patch(monkeypatch, h)
     l = LLM("custom", "k", "AutoSetModelByKey", "https://x.test/v1")
     assert l.auto and l.model == ""
     r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
     assert l.model == "good" and "good" in r["content"]
+
+
+def test_auto_rejects_a_model_that_ignores_tools(monkeypatch):
+    """The probe used to accept any 200, so a chat-only model became the agent's brain."""
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "chatty"}, {"id": "tooly"}]})
+        m = json.loads(req.content)["model"]
+        if json.loads(req.content).get("max_tokens") == PROBE_MAX_TOKENS:
+            return _tool_call(m) if m == "tooly" else _text_only(m)
+        return _ok(m)
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "tooly", f"a model that ignores tools was selected: {l.model!r}"
+
+
+def test_auto_raises_when_no_model_can_call_tools(monkeypatch):
+    """With no tool-capable model the agent must fail loudly, not answer without data."""
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "chatty"}, {"id": "chatty2"}]})
+        return _text_only(json.loads(req.content)["model"])
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    try:
+        asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+        raise AssertionError("expected a hard error, got an answer")
+    except AssertionError:
+        raise
+    except Exception as e:
+        assert "no listed model" in str(e).lower() or "tool call" in str(e).lower(), str(e)[:200]
+    assert l.model == ""
 
 
 def test_auto_switches_when_model_runs_out(monkeypatch):
@@ -41,13 +97,12 @@ def test_auto_switches_when_model_runs_out(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "good"}, {"id": "other"}]})
-        import json
         m = json.loads(req.content)["model"]
         if m == "auto":
             return httpx.Response(404, json={"error": {"code": "model_not_found"}})
         if m == "good" and state["good_dead"]:
             return httpx.Response(402, json={"error": {"code": "free_tier_quota_exceeded"}})
-        return _ok(m)
+        return _answered(m, req)
     _patch(monkeypatch, h)
     l = LLM("custom", "k", "auto", "https://x.test/v1")
     asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
@@ -61,8 +116,7 @@ def test_prefer_order(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "a"}, {"id": "b-flash"}]})
-        import json
-        return _ok(json.loads(req.content)["model"])
+        return _answered(json.loads(req.content)["model"], req)
     _patch(monkeypatch, h)
     monkeypatch.setenv("LLM_MODEL_PREFER", "flash")
     l = LLM("custom", "k", "auto", "https://x.test/v1")
@@ -79,8 +133,7 @@ def test_router_auto_used_when_accepted(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "x"}]})
-        import json
-        return _ok(json.loads(req.content)["model"])
+        return _answered(json.loads(req.content)["model"], req)
     _patch(monkeypatch, h)
     l = LLM("custom", "k", "auto", "https://x.test/v1")
     asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
@@ -105,11 +158,10 @@ def test_probe_never_waits_on_5xx(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "dead"}, {"id": "good"}]})
-        import json
         m = json.loads(req.content)["model"]
         calls.append(m)
         if m == "good":
-            return _ok(m)
+            return _answered(m, req)
         return httpx.Response(503, headers={"retry-after": "60"}, json={"error": {"message": "upstream 404"}})
     _patch(monkeypatch, h)
     monkeypatch.setenv("LLM_RETRIES", "3")
@@ -124,13 +176,12 @@ def test_auto_switches_on_timeout(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "slow"}, {"id": "fast"}]})
-        import json
         m = json.loads(req.content)["model"]
         if m == "auto":
             return httpx.Response(404, json={"error": {"code": "model_not_found"}})
-        if m == "slow" and json.loads(req.content).get("max_tokens") != 5:   # passes the probe, hangs on real work
+        if m == "slow" and json.loads(req.content).get("max_tokens") != PROBE_MAX_TOKENS:   # passes the probe, hangs on real work
             raise httpx.ReadTimeout("slow")
-        return _ok(m)
+        return _answered(m, req)
     _patch(monkeypatch, h)
     l = LLM("custom", "k", "auto", "https://x.test/v1")
     r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
