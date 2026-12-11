@@ -6,7 +6,7 @@ import httpx
 from bitunix_agent.agent import llm as llm_mod
 from bitunix_agent.agent.llm import LLM
 
-PROBE_MAX_TOKENS = 5   # the auto-model probe sends this; a real call never does
+PROBE_MAX_TOKENS = 64   # enough room for a tool call; a real call uses 4096
 
 
 def _patch(monkeypatch, handler):
@@ -63,8 +63,11 @@ def test_auto_rejects_a_model_that_ignores_tools(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "chatty"}, {"id": "tooly"}]})
-        m = json.loads(req.content)["model"]
-        if json.loads(req.content).get("max_tokens") == PROBE_MAX_TOKENS:
+        payload = json.loads(req.content)
+        m = payload["model"]
+        if payload.get("max_tokens") == PROBE_MAX_TOKENS:
+            assert payload.get("tool_choice") == "required"
+            assert "call the ping function" in payload["messages"][-1]["content"].lower()
             return _tool_call(m) if m == "tooly" else _text_only(m)
         return _ok(m)
     _patch(monkeypatch, h)

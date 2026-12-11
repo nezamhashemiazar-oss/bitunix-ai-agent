@@ -161,8 +161,13 @@ class LLM:
         for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
             try:
                 self._probing = True
-                out = await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
-                                                                tools=probe_tool, max_tokens=5)
+                out = await self.client.chat.completions.create(
+                    model=mid,
+                    messages=[{"role": "user", "content": "Call the ping function now. It takes no arguments."}],
+                    tools=probe_tool,
+                    tool_choice="required",
+                    max_tokens=64,
+                )
                 self._probing = False
                 if not _probe_called_a_tool(out):
                     # 200 with plain text: the endpoint ignored `tools`. Such a model can chat but cannot run
