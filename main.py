@@ -1,4 +1,5 @@
-import os, asyncio
+import os
+import asyncio
 from urllib.parse import parse_qs, urlparse
 from aiohttp import web
 from telegram import Update
@@ -10,7 +11,7 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 PORT = int(os.getenv("PORT", "8000"))
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Hi! Do /login to connect Codex / GitHub / Opencode / Kilo / Kiro / Hermes with OAuth.\n\nFor Codex on Railway: /login -> Codex -> login -> copy code -> /codex CODE")
+    await update.message.reply_text("Hi! Do /login to connect Codex / GitHub / Opencode / Kilo / Kiro / Hermes.")
 
 async def health(request):
     return web.json_response({"ok": True, "providers": list(oauth.PROVIDERS.keys())})
@@ -24,17 +25,15 @@ async def oauth_callback(request):
         return web.Response(text=f"❌ Login failed: {error}", status=400)
     if not code or not state:
         return web.Response(text="❌ Missing code/state", status=400)
-    # Figure provider from pending files - try each provider's pending
-    # handle_callback finds pending by state
+    last_err = "unknown"
     for provider in oauth.PROVIDERS:
         if provider == "codex":
-            continue  # Codex uses manual /codex, not callback
+            continue
         try:
             user_id, prov = await oauth.handle_callback(provider, code, state)
-            return web.Response(text=f"✅ Logged in to {prov}! Go back to Telegram and do /login -> My Models", status=200)
+            return web.Response(text=f"✅ Logged in to {prov}! Go back to Telegram.", status=200)
         except Exception as e:
-            # Try next provider, only fail if none matched
-            last_err = e
+            last_err = str(e)
             continue
     return web.Response(text=f"❌ Login failed: {last_err}", status=400)
 
@@ -54,7 +53,6 @@ async def main():
     if not TOKEN:
         print("TELEGRAM_BOT_TOKEN missing!")
         return
-    # Delete any webhook - polling mode for Railway
     tg_app = Application.builder().token(TOKEN).build()
     tg_app.add_handler(CommandHandler("start", start_cmd))
     tg_app.add_handler(CommandHandler("login", login_menu))
@@ -70,8 +68,6 @@ async def main():
     try:
         while True:
             await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
     finally:
         await tg_app.updater.stop()
         await tg_app.stop()
