@@ -1,43 +1,81 @@
-import sys, pathlib
-print("=== START main.py ===", flush=True)
-print("CWD:", pathlib.Path.cwd(), flush=True)
-print("ROOT FILES:", sorted([p.name for p in pathlib.Path(".").glob("*.py")]), flush=True)
-print("AGENT FILES:", sorted([p.name for p in pathlib.Path("bitunix_agent").glob("*.py")]) if pathlib.Path("bitunix_agent").exists() else "no bitunix_agent folder", flush=True)
+import os, asyncio
+from urllib.parse import parse_qs, urlparse
+from aiohttp import web
+from telegram import Update
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+import oauth_gateway as oauth
+from telegram_oauth import login_menu, on_oauth_button, on_logout, codex_code_handler
 
-import os, threading
-from dotenv import load_dotenv
-load_dotenv()
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler
-import telegram_oauth, oauth_gateway as oauth
-from bitunix_agent.agent.llm import LLM
-import uvicorn
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+PORT = int(os.getenv("PORT", "8000"))
 
-def run_callback():
-    import oauth_callback
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(oauth_callback.app, host="0.0.0.0", port=port)
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Hi! Do /login to connect Codex / GitHub / Opencode / Kilo / Kiro / Hermes with OAuth.\n\nFor Codex on Railway: /login -> Codex -> login -> copy code -> /codex CODE")
 
-async def make_llm_for_user(user_id: int):
-    tok = await oauth.get_valid_token(user_id)
-    if not tok: raise RuntimeError("Not logged in. Send /login in Telegram.")
-    provider = oauth.get_default_provider(user_id)
-    model = oauth._load_all().get(f"{user_id}:default_model", "")
-    base_map = {"codex": "https://chatgpt.com/backend-api/codex", "github": "https://models.github.ai/inference", "kilo": oauth.PROVIDERS["kilo"]["api_base"], "kiro": oauth.PROVIDERS["kiro"]["api_base"], "hermes": oauth.PROVIDERS["hermes"]["api_base"]}
-    return LLM(provider="custom", api_key=tok["access_token"], model=model or "auto", base_url=base_map[provider])
+async def health(request):
+    return web.json_response({"ok": True, "providers": list(oauth.PROVIDERS.keys())})
 
-async def start(update, context):
-    await update.message.reply_text("Hi! Send /login to connect Codex / GitHub / Kilo / Kiro / Hermes with OAuth, then just chat.")
+async def oauth_callback(request):
+    q = parse_qs(urlparse(str(request.url)).query)
+    code = q.get("code", [None])[0]
+    state = q.get("state", [None])[0]
+    error = q.get("error", [None])[0]
+    if error:
+        return web.Response(text=f"❌ Login failed: {error}", status=400)
+    if not code or not state:
+        return web.Response(text="❌ Missing code/state", status=400)
+    # Figure provider from pending files - try each provider's pending
+    # handle_callback finds pending by state
+    for provider in oauth.PROVIDERS:
+        if provider == "codex":
+            continue  # Codex uses manual /codex, not callback
+        try:
+            user_id, prov = await oauth.handle_callback(provider, code, state)
+            return web.Response(text=f"✅ Logged in to {prov}! Go back to Telegram and do /login -> My Models", status=200)
+        except Exception as e:
+            # Try next provider, only fail if none matched
+            last_err = e
+            continue
+    return web.Response(text=f"❌ Login failed: {last_err}", status=400)
 
-def main():
-    threading.Thread(target=run_callback, daemon=True).start()
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    app = Application.builder().token(token).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("login", telegram_oauth.login_menu))
-    app.add_handler(CallbackQueryHandler(telegram_oauth.on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|logout_menu|codex_check)"))
-    app.add_handler(CallbackQueryHandler(telegram_oauth.on_logout, pattern=r"^oauth_logout:"))
-    print("Bot running. Send /login in Telegram.")
-    app.run_polling()
+async def run_web():
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/oauth/callback", oauth_callback)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    print(f"Web server on 0.0.0.0:{PORT}")
+    while True:
+        await asyncio.sleep(3600)
+
+async def main():
+    if not TOKEN:
+        print("TELEGRAM_BOT_TOKEN missing!")
+        return
+    # Delete any webhook - polling mode for Railway
+    tg_app = Application.builder().token(TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", start_cmd))
+    tg_app.add_handler(CommandHandler("login", login_menu))
+    tg_app.add_handler(CommandHandler("codex", codex_code_handler))
+    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|logout_menu)"))
+    tg_app.add_handler(CallbackQueryHandler(on_logout, pattern=r"^oauth_logout:"))
+    await tg_app.initialize()
+    await tg_app.bot.delete_webhook(drop_pending_updates=True)
+    await tg_app.start()
+    print("Bot started polling...")
+    web_task = asyncio.create_task(run_web())
+    await tg_app.updater.start_polling(drop_pending_updates=False)
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        await tg_app.updater.stop()
+        await tg_app.stop()
+        await tg_app.shutdown()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
