@@ -75,12 +75,31 @@ def _jwt(payload):
 
 # --------------------------------------------------------------------------- built-in clients, key persistence
 
-def test_codex_client_id_is_the_real_muse_one(gwmod):
-    assert gwmod.PROVIDERS["codex"]["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrengo"  # not the "...hrann" typo
+def test_codex_client_id_is_the_real_muse_one(gwmod, monkeypatch):
+    # Current Muse/OpenCode client (openai/codex source + OpenCode v2.5.1 binary; live authorize -> 302).
+    # The retired ...hrengo client fails with invalid_authorize_client.
+    assert gwmod.PROVIDERS["codex"]["client_id"] == "app_EMoamEEZ73f0CKXaXp7hrann"
     assert gwmod.PROVIDERS["github"]["client_id"]     # built in: no GITHUB_CLIENT_ID in .env needed
     assert gwmod.PROVIDERS["github"].get("device_flow") is True
     with pytest.raises(RuntimeError, match="device"):
         gwmod.start_login(1, "github", "https://example.invalid/callback")
+    # a stale ...hrengo left in CODEX_CLIENT_ID (e.g. Railway variables) must not break login again
+    monkeypatch.setenv("CODEX_CLIENT_ID", gwmod.CODEX_CLIENT_ID_STALE)
+    assert gwmod._codex_client_id() == gwmod.CODEX_CLIENT_ID_DEFAULT
+
+
+@pytest.mark.asyncio
+async def test_codex_authorize_url_matches_muse_opencode_params(gwmod):
+    from urllib.parse import parse_qs, urlparse
+    url = await gwmod.start_codex_manual(5)
+    q = parse_qs(urlparse(url).query)
+    assert q["client_id"][0] == "app_EMoamEEZ73f0CKXaXp7hrann"
+    assert q["redirect_uri"][0] == "http://localhost:1455/auth/callback"
+    assert q["codex_cli_simplified_flow"][0] == "true" and q["originator"][0] == "codex_cli_rs"
+    assert "audience" not in q
+    # generic start_login must also force the registered loopback redirect for codex, never the bot domain
+    url2, _ = gwmod.start_login(5, "codex", "https://bot.example.invalid/oauth/callback")
+    assert parse_qs(urlparse(url2).query)["redirect_uri"][0] == "http://localhost:1455/auth/callback"
 
 
 def test_fernet_key_survives_restart(gwmod, tmp_path, monkeypatch):

@@ -37,7 +37,12 @@ log = logging.getLogger("bitunix.oauth")
 
 # Public OAuth client ids shipped in the official open-source CLIs (Muse, VS Code Copilot).
 # These are NOT secrets — that is why a gateway can offer "login with X" without asking for a client id.
-CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrengo"
+# Codex: app_EMoamEEZ73f0CKXaXp7hrann is the CURRENT Muse/OpenCode client (verified against
+# openai/codex source and the OpenCode v2.5.1 binary; its authorize URL returns 302 to /log-in live).
+# The older ...hrengo client now fails with invalid_authorize_client ("client_id and redirect_uri
+# match your app's registration") — treat it as stale if someone still has it in CODEX_CLIENT_ID.
+CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CKXaXp7hrann"
+CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
 COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"   # VS Code's GitHub Copilot OAuth app (device flow)
 
 CODEX_AUTH_URL = "https://auth.openai.com/oauth/authorize"
@@ -66,7 +71,12 @@ def normalize_provider(name: str | None) -> str:
 
 
 def codex_client_id() -> str:
-    return (os.getenv("CODEX_CLIENT_ID") or "").strip() or CODEX_CLIENT_ID_DEFAULT
+    env = (os.getenv("CODEX_CLIENT_ID") or "").strip()
+    if env == CODEX_CLIENT_ID_STALE:
+        log.warning("CODEX_CLIENT_ID is the retired ...hrengo client (fails invalid_authorize_client); "
+                    "using the current built-in ...hrann instead — delete that env var.")
+        return CODEX_CLIENT_ID_DEFAULT
+    return env or CODEX_CLIENT_ID_DEFAULT
 
 
 def copilot_client_id() -> str:
@@ -288,10 +298,13 @@ def _pkce() -> tuple[str, str]:
 
 def build_codex_auth_url(state: str, verifier: str) -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    # Exact parameter set Muse / OpenCode (legacy browser flow) send — OpenAI rejects the
+    # authorize request with invalid_authorize_client when codex_cli_simplified_flow/originator are missing.
     return CODEX_AUTH_URL + "?" + urlencode({
         "response_type": "code", "client_id": codex_client_id(), "redirect_uri": CODEX_REDIRECT_URI,
         "scope": "openid profile email offline_access", "state": state,
         "code_challenge": challenge, "code_challenge_method": "S256", "id_token_add_organizations": "true",
+        "codex_cli_simplified_flow": "true", "originator": "codex_cli_rs",
     })
 
 
@@ -351,7 +364,7 @@ async def refresh_codex(store: ConnectionStore, conn: dict) -> dict:
         raise RuntimeError("Codex connection has no refresh token; log in again: oauth login codex")
     return await _codex_token_exchange(store, {
         "grant_type": "refresh_token", "client_id": codex_client_id(),
-        "refresh_token": conn["refresh_token"], "scope": "openid profile email",
+        "refresh_token": conn["refresh_token"],
     }, existing=conn)
 
 

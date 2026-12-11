@@ -151,8 +151,21 @@ async def _save_neon(all_tokens):
 # Built-in PUBLIC OAuth client ids (the same trick every gateway dashboard uses for "Add Connection" /
 # "Sign in with X": the official apps ship their client id in the binary, so the user never puts one in .env).
 # CODEX_CLIENT_ID / GITHUB_CLIENT_ID env vars remain as OPTIONAL overrides.
-CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrengo"   # Muse (was mistyped "...hrann" — login always failed)
+# Codex: ...hrann is the CURRENT Muse/OpenCode client (openai/codex source + OpenCode v2.5.1 binary;
+# its authorize URL returns 302 to /log-in live). The retired ...hrengo client fails authorize with
+# invalid_authorize_client — if CODEX_CLIENT_ID still holds it in Railway, ignore it (see _codex_client_id).
+CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CKXaXp7hrann"
+CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
 COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"        # VS Code GitHub Copilot app (device flow, no secret needed)
+
+
+def _codex_client_id():
+    env = (os.getenv("CODEX_CLIENT_ID", "") or "").strip()
+    if env == CODEX_CLIENT_ID_STALE:
+        print("OAuth WARNING: CODEX_CLIENT_ID is the retired ...hrengo client (fails invalid_authorize_client); "
+              "using the current built-in ...hrann instead — delete that env var in Railway.")
+        return CODEX_CLIENT_ID_DEFAULT
+    return env or CODEX_CLIENT_ID_DEFAULT
 
 PROVIDERS = {
     "codex": {
@@ -160,9 +173,8 @@ PROVIDERS = {
         "emoji": "🌀",
         "auth_url": "https://auth.openai.com/oauth/authorize",
         "token_url": "https://auth.openai.com/oauth/token",
-        "client_id": os.getenv("CODEX_CLIENT_ID", "") or CODEX_CLIENT_ID_DEFAULT,
+        "client_id": _codex_client_id(),
         "scope": "openid profile email offline_access",
-        "audience": "https://api.openai.com/v1",
         "api_base": "https://chatgpt.com/backend-api/codex",
         "models_url": "https://chatgpt.com/backend-api/codex/models",
         "use_pkce": True,
@@ -261,6 +273,10 @@ def start_login(user_id, provider, redirect_uri):
     cfg = PROVIDERS[provider]
     if cfg.get("device_flow"):
         raise RuntimeError("This provider uses device login (start_github_device), not a browser redirect")
+    if provider == "codex":
+        # The Codex client is registered ONLY for the localhost loopback redirect; sending the bot's
+        # public domain here is exactly what produces invalid_authorize_client in the browser.
+        redirect_uri = "http://localhost:1455/auth/callback"
     state = secrets.token_urlsafe(24)
     verifier = None
     challenge = None
@@ -284,8 +300,11 @@ def start_login(user_id, provider, redirect_uri):
         params["code_challenge"] = challenge
         params["code_challenge_method"] = "S256"
     if provider == "codex":
-        params["audience"] = cfg["audience"]
+        # Exact params Muse/OpenCode send; missing simplified_flow/originator (or a stray
+        # `audience`) makes OpenAI reject authorize with invalid_authorize_client.
         params["id_token_add_organizations"] = "true"
+        params["codex_cli_simplified_flow"] = "true"
+        params["originator"] = "codex_cli_rs"
     if provider == "github":
         params["allow_signup"] = "true"
     return f"{cfg['auth_url']}?{urlencode(params)}", state
@@ -519,11 +538,12 @@ async def start_codex_manual(user_id):
         "response_type": "code",
         "redirect_uri": "http://localhost:1455/auth/callback",
         "scope": PROVIDERS["codex"]["scope"],
-        "audience": PROVIDERS["codex"]["audience"],
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "state": state,
         "id_token_add_organizations": "true",
+        "codex_cli_simplified_flow": "true",
+        "originator": "codex_cli_rs",
     }
     return f"{PROVIDERS['codex']['auth_url']}?{urlencode(params)}"
 
