@@ -181,6 +181,28 @@ async def test_codex_dynamic_flow_and_refresh(gwmod, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_codex_paste_dispatches_by_callback_shape(gwmod, monkeypatch):
+    """Both pendings exist: a legacy callback (no client_id) must use the legacy exchange even though
+    a dynamic sign-in was started earlier (stale pending must not hijack it), and vice versa."""
+    from urllib.parse import parse_qs, urlparse
+    (gwmod.DATA_DIR / "codex_41.json").write_text(json.dumps(
+        {"verifier": "manual-ver", "state": "legacy-state", "created": time.time()}))
+    dyn_url = await gwmod.start_codex_dynamic(41)
+    dyn_state = parse_qs(urlparse(dyn_url).query)["state"][0]
+    dyn_access = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-dyn2"}})
+    _fake_client(monkeypatch, gwmod, post_map={
+        "api/accounts/oauth/token": [FakeResp({"access_token": dyn_access, "refresh_token": "rtd", "expires_in": 3600})],
+        "auth.openai.com/oauth/token": [FakeResp({"access_token": "legacy-access", "refresh_token": "rtl", "expires_in": 3600})],
+    })
+    legacy = await gwmod.exchange_codex_paste(
+        41, "http://localhost:1455/auth/callback?code=legcode&state=legacy-state")
+    assert legacy["access_token"] == "legacy-access" and not legacy.get("flow")
+    dynamic = await gwmod.exchange_codex_paste(
+        41, f"http://localhost:1455/auth/callback?code=dyncode&state={dyn_state}&client_id=issued-41")
+    assert dynamic["access_token"] == dyn_access and dynamic.get("flow") == "dynamic"
+
+
+@pytest.mark.asyncio
 async def test_codex_manual_stores_account_id(gwmod, monkeypatch):
     (gwmod.DATA_DIR / "codex_88.json").write_text(json.dumps(
         {"verifier": "v" * 43, "state": "s" * 8, "created": time.time()}))

@@ -719,10 +719,23 @@ async def exchange_codex_dynamic(user_id, pasted):
 
 
 async def exchange_codex_paste(user_id, pasted):
-    """Dispatch a pasted Codex callback: dynamic pending -> dynamic exchange, else legacy manual."""
-    if _dynamic_pending_file(user_id).exists():
-        return await exchange_codex_dynamic(user_id, pasted)
+    """Dispatch a pasted Codex callback by its SHAPE, not by which pending file happens to exist:
+    dynamic callbacks carry client_id=oaiapp_...; legacy callbacks don't. (A stale dynamic pending
+    must never hijack a legacy paste — that burns both codes with invalid_grant.)"""
     text = (pasted or "").strip()
+    has_client_id = "client_id=" in text
+    dynamic_pending = _dynamic_pending_file(user_id).exists()
+    manual_pending = (DATA_DIR / f"codex_{user_id}.json").exists()
+    if has_client_id and dynamic_pending:
+        return await exchange_codex_dynamic(user_id, text)
+    if manual_pending:
+        if "code=" in text:
+            q = parse_qs(urlparse(text).query)
+            if q.get("code"):
+                text = q["code"][0]
+        return await exchange_codex_manual(user_id, text)
+    if dynamic_pending:
+        return await exchange_codex_dynamic(user_id, text)
     if "code=" in text:
         q = parse_qs(urlparse(text).query)
         if q.get("code"):

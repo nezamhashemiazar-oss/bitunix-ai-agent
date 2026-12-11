@@ -488,7 +488,13 @@ async def refresh_codex_dynamic(store: ConnectionStore, conn: dict) -> dict:
 
 async def complete_codex_paste(store: ConnectionStore, code: str | None = None,
                                redirect_url: str | None = None, state: str | None = None) -> dict:
-    """Paste completion dispatch: dynamic flow if one is pending, else legacy browser flow."""
+    """Paste completion dispatch by callback SHAPE: dynamic callbacks carry client_id=oaiapp_...;
+    legacy ones don't. (A stale dynamic pending must never hijack a legacy paste.)"""
+    q = parse_qs(urlparse(redirect_url).query) if redirect_url else {}
+    if q.get("client_id") and store.peek_state("codex-dynamic"):
+        return await complete_codex_dynamic(store, code=code, redirect_url=redirect_url, state=state)
+    if store.peek_state("codex"):
+        return await complete_codex_login(store, code=code, redirect_url=redirect_url, state=state)
     if store.peek_state("codex-dynamic"):
         return await complete_codex_dynamic(store, code=code, redirect_url=redirect_url, state=state)
     return await complete_codex_login(store, code=code, redirect_url=redirect_url, state=state)

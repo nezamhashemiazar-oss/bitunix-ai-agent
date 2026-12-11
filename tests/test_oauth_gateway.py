@@ -254,6 +254,26 @@ async def test_oauth_login_codex_dynamic_from_chat(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_complete_codex_paste_dispatches_by_shape(monkeypatch, tmp_path):
+    """Legacy callback (no client_id) must not be hijacked by a stale dynamic pending."""
+    store = ConnectionStore(str(tmp_path / "agent.db"))
+    store.save_state("legacy-state", "codex", verifier="manual-ver", ttl=900)
+    store.save_state("dyn-state", "codex-dynamic", verifier="dyn-ver", device_code="urn:uuid:x", ttl=900)
+    seen = {}
+
+    async def fake_post_form(url, data, headers=None):
+        seen["url"] = url
+        return {"access_token": _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-leg"}}),
+                "refresh_token": "rt", "expires_in": 3600}
+
+    monkeypatch.setattr(oauth_mod, "_post_form", fake_post_form)
+    conn = await oauth_mod.complete_codex_paste(
+        store, redirect_url="http://localhost:1455/auth/callback?code=legcode&state=legacy-state")
+    assert seen["url"] == oauth_mod.CODEX_TOKEN_URL
+    assert json.loads(conn["extra"]).get("flow") != "dynamic"
+
+
+@pytest.mark.asyncio
 async def test_oauth_login_copilot_device_flow_from_chat(monkeypatch):
     async def fake_post_form(url, data, headers=None):
         if "device/code" in url:
