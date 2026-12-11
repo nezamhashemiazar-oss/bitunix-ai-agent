@@ -125,6 +125,8 @@ def test_builtin_oauth_clients_need_no_env(monkeypatch):
     assert "audience" not in q
     monkeypatch.setenv("CODEX_CLIENT_ID", oauth_mod.CODEX_CLIENT_ID_STALE)
     assert oauth_mod.codex_client_id() == oauth_mod.CODEX_CLIENT_ID_DEFAULT   # stale env value ignored
+    monkeypatch.setenv("CODEX_CLIENT_ID", oauth_mod.CODEX_CLIENT_ID_TYPO)
+    assert oauth_mod.codex_client_id() == oauth_mod.CODEX_CLIENT_ID_DEFAULT   # uppercase-K typo ignored too
     assert oauth_mod.normalize_provider("GitHub_Copilot") == "copilot"
 
 
@@ -224,7 +226,8 @@ async def test_oauth_login_codex_device_flow_from_chat(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_oauth_login_codex_dynamic_from_chat(monkeypatch):
-    """Default `oauth login codex` = NEW dynamic 'Sign in with ChatGPT' flow (what current OpenCode uses)."""
+    """`oauth login codex dynamic` = dynamic 'Sign in with ChatGPT' flow (same-host/local only;
+    the default `oauth login codex` is the legacy browser flow a server can redeem)."""
     access = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-dyn"}, "email": "x@y.z"})
 
     async def fake_post_form(url, data, headers=None):
@@ -237,7 +240,7 @@ async def test_oauth_login_codex_dynamic_from_chat(monkeypatch):
     monkeypatch.setattr(oauth_mod, "_post_form", fake_post_form)
     a = _agent()
     try:
-        r1 = await a._local_command("oauth login codex")
+        r1 = await a._local_command("oauth login codex dynamic")
         assert "/api/accounts/authorize" in r1 and "dynamic_agent_client" in r1
         assert "chatgpt.tokens.use.direct" in r1
         url = next(line for line in r1.splitlines() if line.startswith("http"))

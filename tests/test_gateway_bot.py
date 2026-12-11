@@ -77,15 +77,20 @@ def _jwt(payload):
 # --------------------------------------------------------------------------- built-in clients, key persistence
 
 def test_codex_client_id_is_the_real_muse_one(gwmod, monkeypatch):
-    # Current Muse/OpenCode client (openai/codex source + OpenCode v2.5.1 binary; live authorize -> 302).
-    # The retired ...hrengo client fails with invalid_authorize_client.
+    # Current Muse/OpenCode client (openai/codex source CLIENT_ID; live-probed: authorize -> 302,
+    # deviceauth/usercode -> 200). Case-sensitive: lowercase k in ...f0CkXa... — the uppercase-K
+    # spelling and the retired ...hrengo client both fail invalid_client/invalid_authorize_client.
     assert gwmod.PROVIDERS["codex"]["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrann"
+    assert gwmod.CODEX_CLIENT_ID_TYPO == "app_EMoamEEZ73f0CKXaXp7hrann"  # the dead misspelling we shipped
     assert gwmod.PROVIDERS["github"]["client_id"]     # built in: no GITHUB_CLIENT_ID in .env needed
     assert gwmod.PROVIDERS["github"].get("device_flow") is True
     with pytest.raises(RuntimeError, match="device"):
         gwmod.start_login(1, "github", "https://example.invalid/callback")
     # a stale ...hrengo left in CODEX_CLIENT_ID (e.g. Railway variables) must not break login again
     monkeypatch.setenv("CODEX_CLIENT_ID", gwmod.CODEX_CLIENT_ID_STALE)
+    assert gwmod._codex_client_id() == gwmod.CODEX_CLIENT_ID_DEFAULT
+    # ...and neither must the uppercase-K typo value copied from older versions of this repo
+    monkeypatch.setenv("CODEX_CLIENT_ID", gwmod.CODEX_CLIENT_ID_TYPO)
     assert gwmod._codex_client_id() == gwmod.CODEX_CLIENT_ID_DEFAULT
 
 
@@ -203,6 +208,24 @@ async def test_codex_paste_dispatches_by_callback_shape(gwmod, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_codex_dynamic_invalid_grant_explains_same_host_binding(gwmod, monkeypatch):
+    """A dynamic paste rejected invalid_grant must tell the user why (same-host binding) and what
+    to use instead — not leave them with a raw {'error': 'invalid_grant'} dict (the reported bug)."""
+    from urllib.parse import parse_qs, urlparse
+    dyn_url = await gwmod.start_codex_dynamic(43)
+    dyn_state = parse_qs(urlparse(dyn_url).query)["state"][0]
+    _fake_client(monkeypatch, gwmod, post_map={
+        "api/accounts/oauth/token": [FakeResp({"error": "invalid_grant"}, 400)],
+    })
+    with pytest.raises(RuntimeError) as ei:
+        await gwmod.exchange_codex_paste(
+            43, f"http://localhost:1455/auth/callback?code=zz&state={dyn_state}&client_id=issued-43")
+    msg = str(ei.value)
+    assert msg.startswith("Codex exchange failed: {'error': 'invalid_grant'}")
+    assert "same machine" in msg and "Device code" in msg
+
+
+@pytest.mark.asyncio
 async def test_codex_manual_stores_account_id(gwmod, monkeypatch):
     (gwmod.DATA_DIR / "codex_88.json").write_text(json.dumps(
         {"verifier": "v" * 43, "state": "s" * 8, "created": time.time()}))
@@ -277,11 +300,17 @@ async def test_codex_handler_accepts_full_redirect_url(tgmod, gwmod, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_telegram_codex_button_starts_dynamic_signin(tgmod, gwmod, monkeypatch):
-    async def fake_start(user_id):
+async def test_telegram_codex_button_offers_device_and_browser_not_dynamic(tgmod, gwmod, monkeypatch):
+    """The Codex button must NOT start the dynamic 'Sign in with ChatGPT' flow: its codes are bound
+    to the authorizing host/session, so a server bot redeeming them always gets invalid_grant
+    (the reported bug). It offers the two server-redeemable flows instead."""
+    started = {}
+
+    async def fake_dynamic(user_id):
+        started["dynamic"] = True
         return "https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&state=s1"
 
-    monkeypatch.setattr(gwmod, "start_codex_dynamic", fake_start)
+    monkeypatch.setattr(gwmod, "start_codex_dynamic", fake_dynamic)
     captured = {}
 
     async def answer():
@@ -292,9 +321,13 @@ async def test_telegram_codex_button_starts_dynamic_signin(tgmod, gwmod, monkeyp
 
     q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=66), data="oauth_login:codex")
     await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
-    assert "Sign in with ChatGPT" in captured["text"] and "/codex <pasted-full-url>" in captured["text"]
-    datas = [b.callback_data for row in captured["reply_markup"].inline_keyboard for b in row if b.callback_data]
+    assert started == {}                                  # dynamic flow was not started
+    assert "Device code" in captured["text"] and "Browser login" in captured["text"]
+    assert "invalid_grant" in captured["text"]            # explains why old links are dead
+    buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
+    datas = [b.callback_data for b in buttons if b.callback_data]
     assert "oauth_codex_device" in datas and "oauth_codex_browser" in datas
+    assert all(not b.url for b in buttons)                # no direct (dynamic) sign-in URL button
 
 
 @pytest.mark.asyncio

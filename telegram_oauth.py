@@ -61,8 +61,10 @@ async def codex_code_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not context.args:
         await update.message.reply_text(
             "Usage: /codex PASTE_THE_FULL_REDIRECT_URL\n"
-            "Paste the FULL callback URL from the address bar (…/auth/callback?code=...&state=...&client_id=...). "
-            "For the legacy browser login, just the code also works.")
+            "Paste the FULL callback URL from the address bar (…/auth/callback?code=...&state=...). "
+            "Start it with /login -> Codex -> Browser login (legacy) — just the code also works there. "
+            "Old dynamic 'Sign in with ChatGPT' callbacks cannot be redeemed by this server "
+            "(they fail invalid_grant) — use Device code or Browser login instead.")
         return
     pasted = " ".join(context.args).strip()
     try:
@@ -191,30 +193,28 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("oauth_login:"):
         provider = data.split(":", 1)[1]
         if provider == "codex":
-            # NEW dynamic 'Sign in with ChatGPT' flow (what current OpenCode uses and what works for
-            # users where the legacy authorize URL gets invalid_authorize_client).
-            try:
-                url = await oauth.start_codex_dynamic(user_id)
-            except Exception as e:
-                await _edit(q, f"❌ Codex sign-in failed to start: {e}")
-                return
+            # Do NOT offer the dynamic 'Sign in with ChatGPT' flow here: its codes are bound to the
+            # host/browser session that authorized them (OpenCode-local token sharing), so this server
+            # bot can never redeem them — every such paste fails `invalid_grant` (seen live, 3x).
+            # The two server-viable flows below both use the static Muse client and exchange
+            # server-side: device code (no paste at all) and legacy browser (paste the callback).
             kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔐 Sign in with ChatGPT", url=url)],
-                [InlineKeyboardButton("⌨️ Device code instead", callback_data="oauth_codex_device")],
-                [InlineKeyboardButton("🌐 Legacy browser login", callback_data="oauth_codex_browser")],
+                [InlineKeyboardButton("⌨️ Device code (recommended)", callback_data="oauth_codex_device")],
+                [InlineKeyboardButton("🌐 Browser login (paste callback)", callback_data="oauth_codex_browser")],
                 [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
             ])
             await _edit(q,
-                        "**Sign in with ChatGPT**\n\n"
-                        "1. Tap **🔐 Sign in with ChatGPT** and sign in\n"
-                        "2. After sign-in (and any Continue/Allow screens) the address bar must switch to "
-                        "`localhost:1455/auth/callback?code=...` — that page may not load, **that's normal**\n"
-                        "3. Copy the **FULL URL** from the address bar and send it here:\n"
-                        "`/codex <pasted-full-url>`\n\n"
-                        "⚠️ If the ChatGPT **app** or chatgpt.com home opens instead: open the sign-in link in "
-                        "**Chrome** (not the Telegram in-app browser / ChatGPT app), and if you are already "
-                        "logged into chatgpt.com there, log out first, then tap Codex here again for a fresh link. "
-                        "A computer browser works most reliably.",
+                        "**Log in to Codex (ChatGPT)**\n\n"
+                        "Pick a way that works with this bot running on a server:\n\n"
+                        "⌨️ **Device code** — tap below, sign in, and enter the short code shown. "
+                        "Nothing long to copy.\n\n"
+                        "🌐 **Browser login** — sign in in Chrome (not the Telegram in-app browser), "
+                        "then copy the FULL `localhost:1455/auth/callback?...` URL from the address bar "
+                        "and send it here as `/codex <pasted-url>`.\n\n"
+                        "⚠️ Old 'Sign in with ChatGPT' links no longer work here: their codes can only "
+                        "be redeemed by the same machine that authorized them, so pasting one only "
+                        "returns `invalid_grant`. If you already have such a code, throw it away and "
+                        "start again with one of the two options above.",
                         reply_markup=kb)
             return
         if provider == "github":

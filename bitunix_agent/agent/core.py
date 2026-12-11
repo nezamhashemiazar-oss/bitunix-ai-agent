@@ -398,8 +398,9 @@ class Agent:
         args = rest.split()
         cmd = args[0].lower() if args else ""
         help_text = ("OAuth connections (no client id or key in .env needed):\n"
-                     "oauth login codex — Sign in with ChatGPT (link, then paste the FULL callback URL back: oauth codex <paste>)\n"
-                     "oauth login codex device + oauth codex done — device-code login; oauth login codex browser — legacy browser login\n"
+                     "oauth login codex — browser login (link, then paste the FULL callback URL back: oauth codex <paste>)\n"
+                     "oauth login codex device + oauth codex done — device-code login (recommended on a server/phone); "
+                     "oauth login codex dynamic — same-host only, a server cannot redeem those codes (invalid_grant)\n"
                      "oauth login copilot — GitHub Copilot device login, then: oauth copilot done\n"
                      "oauth gateway add <base_url> [key] [model] — e.g. oauth gateway add http://127.0.0.1:20128/v1\n"
                      "oauth list | oauth activate <provider-or-id> | oauth disconnect [provider-or-id]\n"
@@ -422,19 +423,12 @@ class Agent:
                 target = normalize_provider(args[1]) if len(args) > 1 else ""
                 if target == "codex":
                     sub = args[2].lower() if len(args) > 2 else ""
-                    if sub == "browser":
-                        res = await oauth_mod.start_codex_login(self.oauth)
-                        return ("Codex browser login (legacy) — open this link and sign in:\n"
-                                f"{res['auth_url']}\n\n"
-                                "After login the browser lands on a localhost:1455 page that may not load — that's fine: "
-                                "copy the FULL URL from the address bar and send it back here:\n"
-                                "oauth codex <pasted-url>   (valid 15 minutes)")
                     if sub == "device":
                         try:
                             res = await oauth_mod.start_codex_device(self.oauth)
                         except Exception as e:
-                            res = await oauth_mod.start_codex_dynamic(self.oauth)
-                            return (f"⚠️ Codex device login unavailable ({str(e)[:160]}). Sign-in link instead:\n"
+                            res = await oauth_mod.start_codex_login(self.oauth)
+                            return (f"⚠️ Codex device login unavailable ({str(e)[:160]}). Browser login instead:\n"
                                     f"{res['auth_url']}\n\n"
                                     "Sign in, then copy the FULL callback URL from the address bar and send:\n"
                                     "oauth codex <pasted-url>")
@@ -442,18 +436,29 @@ class Agent:
                                 f"1. Open {res['verification_uri']}\n"
                                 f"2. Sign in and enter this code: {res['user_code']}\n"
                                 "3. Then send: oauth codex done")
-                    # Default: NEW dynamic 'Sign in with ChatGPT' flow (what current OpenCode uses).
-                    res = await oauth_mod.start_codex_dynamic(self.oauth)
-                    return ("Codex login — open this link and sign in with ChatGPT:\n"
+                    if sub == "dynamic":
+                        # Same-host/local only: dynamic codes are bound to the authorizing
+                        # host/session, so a server bot redeeming them gets invalid_grant.
+                        res = await oauth_mod.start_codex_dynamic(self.oauth)
+                        return ("Codex login (dynamic 'Sign in with ChatGPT' — same-machine only):\n"
+                                f"{res['auth_url']}\n\n"
+                                "After sign-in copy the FULL localhost:1455/auth/callback URL and send it back:\n"
+                                "oauth codex <pasted-url>   (valid 15 minutes)\n"
+                                "⚠️ This only works if this bot runs on the same machine/IP as your browser. "
+                                "On a server use plain 'oauth login codex' or 'oauth login codex device'.")
+                    # Default (also `browser`): legacy browser flow with the static Muse client.
+                    # Its code is redeemed server-side at /oauth/token, unlike dynamic codes.
+                    res = await oauth_mod.start_codex_login(self.oauth)
+                    return ("Codex browser login — open this link and sign in:\n"
                             f"{res['auth_url']}\n\n"
-                            "After sign-in (and any Continue screens) the address bar must switch to a "
-                            "localhost:1455/auth/callback?... URL — that page may not load, that's fine: "
-                            "copy the FULL URL (it contains code + client_id) and send it back here:\n"
+                            "After login (and any Continue screens) the browser lands on a "
+                            "localhost:1455/auth/callback?... URL that may not load — that's fine: "
+                            "copy the FULL URL from the address bar and send it back here:\n"
                             "oauth codex <pasted-url>   (valid 15 minutes)\n"
-                            "⚠️ If the ChatGPT app/home opens instead, open the link in Chrome (not Telegram's "
-                            "in-app browser / ChatGPT app); if already logged into chatgpt.com there, log out "
+                            "⚠️ Open the link in Chrome (not Telegram's in-app browser / ChatGPT app); "
+                            "if the ChatGPT app/home opens instead, log out of chatgpt.com in Chrome "
                             "first and retry with a fresh 'oauth login codex'. A computer browser is most reliable.\n"
-                            "(Alternatives: 'oauth login codex device' for a device code, 'oauth login codex browser' for legacy browser login)")
+                            "(Alternative: 'oauth login codex device' for a device code — best on a phone)")
                 if target == "copilot":
                     res = await oauth_mod.start_copilot_login(self.oauth)
                     return ("GitHub Copilot login — open this link and enter the code (no client id needed):\n"

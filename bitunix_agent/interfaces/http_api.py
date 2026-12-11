@@ -351,10 +351,13 @@ def build_app(agent) -> Starlette:
             if flow == "device":
                 try:
                     return {"ok": True, **await oauth_mod.start_codex_device(store)}
-                except Exception as e:  # device endpoint unreachable from this server: dynamic sign-in still works
-                    return {"ok": True, "device_error": str(e)[:200], **await oauth_mod.start_codex_dynamic(store)}
-            # Default: NEW dynamic 'Sign in with ChatGPT' flow (same as current OpenCode).
-            return {"ok": True, **await oauth_mod.start_codex_dynamic(store)}
+                except Exception as e:  # device endpoint unreachable: fall back to legacy browser (server-redeemable)
+                    return {"ok": True, "device_error": str(e)[:200], **await oauth_mod.start_codex_login(store)}
+            if flow == "dynamic":
+                # Same-host/local deployments only: a server cannot redeem dynamic codes (invalid_grant).
+                return {"ok": True, **await oauth_mod.start_codex_dynamic(store)}
+            # Default: legacy browser flow (static Muse client, redeemed server-side at /oauth/token).
+            return {"ok": True, **await oauth_mod.start_codex_login(store)}
         if prov == "copilot":
             return {"ok": True, **await oauth_mod.start_copilot_login(store)}
         if prov in ("gateway", "custom", ""):

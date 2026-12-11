@@ -157,11 +157,15 @@ async def _save_neon(all_tokens):
 # invalid_authorize_client — if CODEX_CLIENT_ID still holds it in Railway, ignore it (see _codex_client_id).
 CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
+CODEX_CLIENT_ID_TYPO = "app_EMoamEEZ73f0CKXaXp7hrann"  # uppercase-K misspelling: dead client, never use
 COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"        # VS Code GitHub Copilot app (device flow, no secret needed)
 
 
 # NEW 'Sign in with ChatGPT' dynamic-registration flow (current OpenCode): first sign-in presents
 # client_id=dynamic_agent_client; OpenAI returns an issued per-user client_id in the callback.
+# NOTE: kept only for same-host/local deployments (bot + browser on one machine/IP, like OpenCode
+# itself). From a server (Railway etc.) exchanging these codes fails invalid_grant — the flows
+# offered in Telegram are device-code and legacy browser, which exchange server-side by design.
 CODEX_DYNAMIC_AUTH_URL = "https://auth.openai.com/api/accounts/authorize"
 CODEX_DYNAMIC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 CODEX_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
@@ -632,7 +636,16 @@ async def _exchange_code_for_tokens(user_id, code, verifier, redirect_uri, clien
         if "error" in d:
             print(f"Codex token exchange rejected: HTTP {r.status_code} error={d.get('error')} "
                   f"url={token_url or PROVIDERS['codex']['token_url']}")
-            raise RuntimeError(f"Codex exchange failed: {d}")
+            hint = ""
+            if d.get("error") == "invalid_grant" and (token_url or "") == CODEX_DYNAMIC_TOKEN_URL:
+                # Dynamic 'Sign in with ChatGPT' codes are bound to the host/browser session that
+                # authorized them (OpenCode-local token sharing): a server bot pasting them in from
+                # another IP/host always gets invalid_grant. Say so instead of leaving a raw dict.
+                hint = (" — this was a dynamic 'Sign in with ChatGPT' code, which can only be redeemed "
+                        "by the same machine that authorized it, not by this server bot. Start again via "
+                        "/login -> Codex -> 'Device code' or 'Browser login (legacy)', and paste/send "
+                        "that new callback/code instead.")
+            raise RuntimeError(f"Codex exchange failed: {d}{hint}")
     token_data = {
         "provider": "codex",
         "access_token": d.get("access_token"),

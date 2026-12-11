@@ -44,6 +44,7 @@ log = logging.getLogger("bitunix.oauth")
 # match your app's registration") — treat it as stale if someone still has it in CODEX_CLIENT_ID.
 CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
+CODEX_CLIENT_ID_TYPO = "app_EMoamEEZ73f0CKXaXp7hrann"  # uppercase-K misspelling: dead client, never use
 COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"   # VS Code's GitHub Copilot OAuth app (device flow)
 
 CODEX_AUTH_URL = "https://auth.openai.com/oauth/authorize"
@@ -58,8 +59,12 @@ CODEX_DEFAULT_MODEL = "gpt-5-codex"
 # NEW "Sign in with ChatGPT" dynamic-registration flow (what current OpenCode uses; verified in its
 # chatgpt provider source): first sign-in presents client_id=dynamic_agent_client, OpenAI registers a
 # user-owned client and returns its issued client_id in the callback. No static client/redirect
-# registration is involved — which is why this works where the legacy authorize URL gets
-# invalid_authorize_client (stale client, VPN/datacenter IP gating on /oauth/authorize, ...).
+# registration is involved.
+# NOTE: kept only for same-host/local deployments (bot + browser on one machine/IP, like OpenCode
+# itself). From a server, exchanging these codes fails invalid_grant (bound to the authorizing
+# host/session) — so the DEFAULT flows offered anywhere are legacy browser and device code, which
+# exchange server-side. (The legacy authorize failures seen earlier were the dead client ids above,
+# not IP gating: with the correct client, /oauth/authorize returns 302 to /log-in.)
 CODEX_DYNAMIC_AUTH_URL = "https://auth.openai.com/api/accounts/authorize"
 CODEX_DYNAMIC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 CODEX_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
@@ -376,7 +381,13 @@ async def _codex_token_exchange(store: ConnectionStore, data: dict, existing: di
                                                        "originator": "codex_cli_rs"})
     if not isinstance(resp, dict) or resp.get("error") or not resp.get("access_token"):
         err = (resp or {}).get("error_description") or (resp or {}).get("error") or resp
-        raise RuntimeError(f"Codex OAuth failed: {str(err)[:300]}")
+        hint = ""
+        if (resp or {}).get("error") == "invalid_grant" and token_url == CODEX_DYNAMIC_TOKEN_URL:
+            # Dynamic codes are bound to the authorizing host/session; a server cannot redeem them.
+            hint = (" — this was a dynamic 'Sign in with ChatGPT' code, which can only be redeemed by "
+                    "the same machine that authorized it, not by this server. Start again with "
+                    "'oauth login codex' (legacy browser) or 'oauth login codex device'.")
+        raise RuntimeError(f"Codex OAuth failed: {str(err)[:300]}{hint}")
     access = resp["access_token"]
     account, email = _account_and_email(access, resp.get("id_token") or "")
     claims = decode_jwt_claims(resp.get("id_token") or "") or decode_jwt_claims(access)
