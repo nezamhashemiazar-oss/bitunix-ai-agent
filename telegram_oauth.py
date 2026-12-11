@@ -134,6 +134,26 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         await _edit(q, "✅ Logged in to GitHub Copilot!\n\nNow pick your default model:", reply_markup=kb)
         return
+    if data == "oauth_kilo_done":
+        try:
+            res = await oauth.poll_kilo_device(user_id)
+        except Exception as e:
+            await _edit(q, f"❌ {e}")
+            return
+        if isinstance(res, dict) and res.get("pending"):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_kilo_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q, "⏳ Still waiting for approval on Kilo. Enter the code there, then tap Connect again.",
+                        reply_markup=kb)
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 My Models", callback_data="oauth_models")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+        ])
+        await _edit(q, "✅ Logged in to Kilo Gateway!\n\nNow pick your default model:", reply_markup=kb)
+        return
     if data == "oauth_opencode_done":
         try:
             res = await oauth.poll_opencode_device(user_id)
@@ -235,6 +255,37 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "be redeemed by the same machine that authorized them, so pasting one only "
                         "returns `invalid_grant`. If you already have such a code, throw it away and "
                         "start again with one of the two options above.",
+                        reply_markup=kb)
+            return
+        if provider in ("kiro", "hermes"):
+            # No dead-domain browser trips: these have no third-party OAuth login (see PROVIDERS notes).
+            reason = oauth.PROVIDERS[provider].get("unavailable_reason") or f"{oauth.PROVIDERS[provider]['name']} login is unavailable."
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q,
+                        f"**{oauth.PROVIDERS[provider]['name']} — not available here**\n\n{reason}",
+                        reply_markup=kb)
+            return
+        if provider == "kilo":
+            # Kilo Gateway = DEVICE flow (OAuth 2.1 CIMD client hosted at /oauth/client.json on this
+            # bot's public domain). The type-the-code page is used, not verification_uri_complete
+            # (that link always requires a passkey step-up per Kilo docs).
+            try:
+                verify_url, user_code = await oauth.start_kilo_device(user_id)
+            except Exception as e:
+                await _edit(q, f"❌ Kilo device login could not start: {e}")
+                return
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔐 Open Kilo device page", url=verify_url)],
+                [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_kilo_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q,
+                        "**Kilo Gateway Login (device code)**\n\n"
+                        "1. Tap **🔐 Open Kilo device page**, sign in to Kilo and approve\n"
+                        f"2. Enter this code: `{user_code}`\n"
+                        "3. Tap **✅ I've entered the code — Connect** below",
                         reply_markup=kb)
             return
         if provider == "opencode":

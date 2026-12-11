@@ -16,7 +16,12 @@ async def callback(request):
 async def root(request):
     return JSONResponse({"ok": True, "providers": list(oauth.PROVIDERS.keys())})
 
+async def kilo_client_metadata(request):
+    # Kilo OAuth 2.1 CIMD document (client_id URL Kilo fetches before login); see main.py.
+    return JSONResponse(oauth.kilo_client_metadata())
+
 app = Starlette(routes=[
     Route("/oauth/callback", callback),
+    Route("/oauth/client.json", kilo_client_metadata),
     Route("/", root),
 ])

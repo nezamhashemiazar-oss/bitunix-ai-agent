@@ -206,6 +206,43 @@ def _opencode_console_server():
 def _opencode_client_id():
     return (os.getenv("OPENCODE_CLIENT_ID", "") or "").strip() or OPENCODE_CONSOLE_CLIENT_ID
 
+# Kilo Gateway OAuth 2.1 (kilo.ai/docs/gateway/oauth): there is NO app registration/secret — the
+# client_id is an HTTPS URL of a Client ID Metadata Document (CIMD) JSON hosted by the app, which
+# Kilo fetches at flow start. Endpoints live on uts.kiloapps.io, inference on ai-gateway.kilo.ai.
+# (The old defaults — app.kilocodelabs.com/oauth/authorize — are NXDOMAIN, api.kilo.ai/v1 is 404.)
+KILO_ISSUER = "https://uts.kiloapps.io"
+KILO_GATEWAY = "https://ai-gateway.kilo.ai"
+KILO_SCOPE = "kilo-gateway:inference"
+PUBLIC_BASE_DEFAULT = "https://trad.jrockmachine.dpdns.org"
+
+
+def _public_base_url():
+    """This bot's public origin (for the Kilo CIMD document + callback), from OAUTH_REDIRECT_URI."""
+    uri = (os.getenv("OAUTH_REDIRECT_URI", "") or "").strip().rstrip("/")
+    if uri.endswith("/oauth/callback"):
+        uri = uri[: -len("/oauth/callback")]
+    return uri or PUBLIC_BASE_DEFAULT
+
+
+def _kilo_client_id():
+    return (os.getenv("KILO_CLIENT_ID", "") or "").strip() or f"{_public_base_url()}/oauth/client.json"
+
+
+def kilo_client_metadata():
+    """CIMD document served at /oauth/client.json (see main.py). Declares BOTH interactive grants
+    (authorization_code for the browser flow, device_code for CLIs/headless) plus refresh.
+    Kilo validates: client_id == fetch URL, JSON content type, <=8KiB, no client_secret member."""
+    base = _public_base_url()
+    return {
+        "client_id": f"{base}/oauth/client.json",
+        "client_name": "Bitunix AI Agent",
+        "redirect_uris": [f"{base}/oauth/callback"],
+        "grant_types": ["authorization_code", "refresh_token",
+                        "urn:ietf:params:oauth:grant-type:device_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+
 PROVIDERS = {
     "codex": {
         "name": "Codex (ChatGPT)",
@@ -238,40 +275,65 @@ PROVIDERS = {
         "device_flow": True,
     },
     "kilo": {
+        # Kilo Gateway via DEVICE flow (docs/gateway/oauth#device-code-flow): POST {issuer}/device_authorization
+        # form {client_id=<CIMD URL>, scope=kilo-gateway:inference}, poll {issuer}/token grant device_code.
+        # No client secret exists. Old KILO_*_URL env overrides pointing at kilocodelabs are dead — ignored.
         "name": "Kilo Code",
         "emoji": "⚡",
-        "auth_url": os.getenv("KILO_AUTH_URL", "https://app.kilocodelabs.com/oauth/authorize"),
-        "token_url": os.getenv("KILO_TOKEN_URL", "https://app.kilocodelabs.com/oauth/token"),
-        "client_id": os.getenv("KILO_CLIENT_ID", ""),
-        "client_secret": os.getenv("KILO_CLIENT_SECRET", ""),
-        "scope": "openid profile email offline_access",
-        "api_base": os.getenv("KILO_API_BASE", "https://api.kilo.ai/v1"),
-        "models_url": os.getenv("KILO_MODELS_URL", "https://api.kilo.ai/v1/models"),
-        "use_pkce": True,
+        "auth_url": KILO_ISSUER + "/authorize",
+        "token_url": KILO_ISSUER + "/token",
+        "device_url": KILO_ISSUER + "/device_authorization",
+        "client_id": _kilo_client_id(),
+        "client_secret": "",
+        "scope": KILO_SCOPE,
+        "api_base": KILO_GATEWAY + "/api/v1",
+        "models_url": KILO_GATEWAY + "/api/v1/models",
+        "use_pkce": False,
+        "device_flow": True,
     },
     "kiro": {
+        # UNAVAILABLE as third-party OAuth (live-checked): auth.kiro.dev/api.kiro.dev are NXDOMAIN.
+        # Kiro sign-in exists only inside Kiro's own apps (Builder ID/Google/GitHub/IAM Identity Center
+        # browser+device flows in kiro-cli, docs/getting-started/authentication) — there is no public
+        # OAuth client for gateways, and its ksk_ API keys are for Kiro CLI only. Kept in the menu with
+        # an explanation instead of sending users to a dead-domain browser error.
         "name": "Kiro (AWS)",
         "emoji": "🧠",
-        "auth_url": os.getenv("KIRO_AUTH_URL", "https://auth.kiro.dev/oauth/authorize"),
-        "token_url": os.getenv("KIRO_TOKEN_URL", "https://auth.kiro.dev/oauth/token"),
-        "client_id": os.getenv("KIRO_CLIENT_ID", ""),
-        "client_secret": os.getenv("KIRO_CLIENT_SECRET", ""),
-        "scope": "openid profile email offline_access",
-        "api_base": os.getenv("KIRO_API_BASE", "https://api.kiro.dev/v1"),
-        "models_url": os.getenv("KIRO_MODELS_URL", "https://api.kiro.dev/v1/models"),
-        "use_pkce": True,
+        "auth_url": "https://app.kiro.dev/signin",
+        "token_url": "",
+        "client_id": "",
+        "client_secret": "",
+        "scope": "",
+        "api_base": "https://q.us-east-1.amazonaws.com",
+        "models_url": "",
+        "use_pkce": False,
+        "device_flow": True,
+        "unavailable": True,
+        "unavailable_reason": ("Kiro has no sign-in for third-party apps: you sign in only inside the "
+                               "Kiro IDE/CLI/Web app (AWS Builder ID, Google, GitHub or your organization's "
+                               "identity provider), and its ksk_ API keys work only in Kiro CLI. "
+                               "Use Codex, GitHub Copilot, OpenCode Console or Kilo here instead."),
     },
     "hermes": {
+        # UNAVAILABLE: no such hosted service exists — auth.hermes.ai and api.hermes.ai are NXDOMAIN
+        # and hermes.ai itself is a parked domain (live-checked). The old entry pointed at invented
+        # hosts; kept only so the menu explains instead of 404ing in the browser.
         "name": "Hermes",
         "emoji": "🪽",
-        "auth_url": os.getenv("HERMES_AUTH_URL", "https://auth.hermes.ai/oauth/authorize"),
-        "token_url": os.getenv("HERMES_TOKEN_URL", "https://auth.hermes.ai/oauth/token"),
-        "client_id": os.getenv("HERMES_CLIENT_ID", ""),
-        "client_secret": os.getenv("HERMES_CLIENT_SECRET", ""),
-        "scope": "openid profile email offline_access",
-        "api_base": os.getenv("HERMES_API_BASE", "https://api.hermes.ai/v1"),
-        "models_url": os.getenv("HERMES_MODELS_URL", "https://api.hermes.ai/v1/models"),
-        "use_pkce": True,
+        "auth_url": "",
+        "token_url": "",
+        "client_id": "",
+        "client_secret": "",
+        "scope": "",
+        "api_base": "",
+        "models_url": "",
+        "use_pkce": False,
+        "device_flow": True,
+        "unavailable": True,
+        "unavailable_reason": ("Hermes is not available: there is no hosted Hermes API/OAuth service "
+                               "(auth.hermes.ai and api.hermes.ai do not exist). If you meant Hermes "
+                               "models, use them through a gateway such as OpenRouter via the agent's "
+                               "gateway connection instead."),
     },
     "opencode": {
         # OpenCode Console via DEVICE flow (opencode provider/opencode.ts): there is NO
@@ -319,6 +381,8 @@ def _pkce():
 
 def start_login(user_id, provider, redirect_uri):
     cfg = PROVIDERS[provider]
+    if cfg.get("unavailable"):
+        raise RuntimeError(cfg.get("unavailable_reason") or f"{cfg['name']} login is unavailable")
     if cfg.get("device_flow") and not (provider == "github" and cfg.get("own_app")):
         # Default GitHub/OpenCode = DEVICE flow (built-in client id, no redirect). ONLY when the user
         # configured their OWN GitHub OAuth app (GITHUB_CLIENT_ID + GITHUB_CLIENT_SECRET both in .env)
@@ -496,6 +560,17 @@ async def _exchange_copilot_token(github_token):
     return d if isinstance(d, dict) and d.get("token") else None
 
 
+def _kilo_inference_token(d):
+    """Kilo token responses carry issued_tokens[] (one JWT per scope); the gateway needs the
+    kilo-gateway:inference one. With only that scope requested it equals the top-level token."""
+    if not isinstance(d, dict):
+        return None
+    for t in d.get("issued_tokens") or []:
+        if isinstance(t, dict) and t.get("scope") == KILO_SCOPE and t.get("access_token"):
+            return t["access_token"]
+    return d.get("access_token")
+
+
 async def refresh_token(user_id, provider):
     all_tokens = _load_all()
     tok = all_tokens.get(f"{user_id}:{provider}")
@@ -543,6 +618,30 @@ async def refresh_token(user_id, provider):
         if d.get("org_id") and d["org_id"] != tok.get("org_id"):
             tok["org_id"] = d["org_id"]
             tok.pop("org_name", None)   # name for the new org is unknown; /api/orgs refetch happens at login
+        tok["updated"] = time.time()
+        all_tokens[f"{user_id}:{provider}"] = tok
+        _save_all(all_tokens)
+        return tok
+    if provider == "kilo" and tok.get("refresh_token"):
+        # Kilo refresh rotates the refresh token on EVERY use (docs danger box): persist the new
+        # value immediately via _save_all below, never retry a lost response, never reuse the old.
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(PROVIDERS["kilo"]["token_url"], data={
+                "grant_type": "refresh_token",
+                "client_id": tok.get("client_id") or _kilo_client_id(),
+                "refresh_token": tok["refresh_token"],
+            }, headers={"Accept": "application/json",
+                        "Content-Type": "application/x-www-form-urlencoded"})
+            try:
+                d = r.json()
+            except Exception:
+                return None
+        access = _kilo_inference_token(d)
+        if not access:
+            return None   # invalid_grant etc.: grant family is gone — user must reconnect (docs)
+        tok["access_token"] = access
+        tok["refresh_token"] = d.get("refresh_token", tok["refresh_token"])
+        tok["expires_at"] = time.time() + int(d.get("expires_in", 600))
         tok["updated"] = time.time()
         all_tokens[f"{user_id}:{provider}"] = tok
         _save_all(all_tokens)
@@ -1123,6 +1222,99 @@ async def poll_opencode_device(user_id):
     all_tokens = _load_all()
     all_tokens[f"{user_id}:opencode"] = token_data
     all_tokens[f"{user_id}:default"] = "opencode"
+    _save_all(all_tokens)
+    f.unlink(missing_ok=True)
+    return token_data
+
+
+# ---------------------------------------------------------------- Kilo Gateway device flow
+# Docs (kilo.ai/docs/gateway/oauth#device-code-flow): POST /device_authorization (form:
+# client_id=<CIMD URL>, scope=kilo-gateway:inference) -> {device_code, user_code, verification_uri,
+# verification_uri_complete, expires_in<=600, interval}; poll POST /token grant device_code.
+# Warns: always show user_code + verification_uri — the _complete link requires a passkey step-up.
+def _kilo_device_interval(raw) -> float:
+    try:
+        return max(1.0, float(str(raw or 5)))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+async def start_kilo_device(user_id):
+    """Returns (verification_url, user_code) — verification_uri (type the code there), NOT _complete."""
+    cfg = PROVIDERS["kilo"]
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(cfg["device_url"], data={
+            "client_id": cfg["client_id"], "scope": cfg["scope"],
+        }, headers={"Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if r.status_code != 200 or not isinstance(d, dict) or not d.get("device_code"):
+        hint = ""
+        if isinstance(d, dict) and d.get("error") in ("invalid_client", "temporarily_unavailable"):
+            hint = (f" — Kilo could not fetch/validate the client metadata document at {cfg['client_id']}; "
+                    "check this bot is reachable at its public domain and /oauth/client.json is deployed "
+                    "(it is served by main.py), or set KILO_CLIENT_ID to your own hosted CIMD URL.")
+        raise RuntimeError(f"Kilo device login could not start (HTTP {r.status_code}): {str(d or r.text)[:220]}{hint}")
+    (DATA_DIR / f"kilo_device_{user_id}.json").write_text(json.dumps({
+        "device_code": d["device_code"], "user_code": d.get("user_code", ""),
+        "interval": _kilo_device_interval(d.get("interval")), "created": time.time(),
+        "expires_at": time.time() + float(d.get("expires_in") or 600),
+    }))
+    verification = d.get("verification_uri") or KILO_ISSUER + "/device"
+    return urljoin(KILO_ISSUER + "/", verification), (d.get("user_code") or "")
+
+
+async def poll_kilo_device(user_id):
+    """One poll attempt: {'pending': True} while waiting, token_data when approved, raises when expired/denied.
+    The device code is single-use: on invalid_grant start a NEW device authorization, never retry it."""
+    f = DATA_DIR / f"kilo_device_{user_id}.json"
+    if not f.exists():
+        raise RuntimeError("No Kilo device login started — tap Kilo Code in /login first")
+    saved = json.loads(f.read_text())
+    if saved.get("expires_at") and saved["expires_at"] < time.time():
+        f.unlink(missing_ok=True)
+        raise RuntimeError("Kilo device code expired — tap Kilo Code in /login again")
+    cfg = PROVIDERS["kilo"]
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(cfg["token_url"], data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": saved["device_code"], "client_id": cfg["client_id"],
+        }, headers={"Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    access = _kilo_inference_token(d)
+    if not access:
+        err = str((d or {}).get("error") or "") if isinstance(d, dict) else ""
+        if err == "authorization_pending":
+            return {"pending": True, "interval": _kilo_device_interval(saved.get("interval"))}
+        if err == "slow_down":
+            return {"pending": True, "interval": _kilo_device_interval(saved.get("interval")) + 5}
+        f.unlink(missing_ok=True)
+        if err in ("access_denied", "expired_token", "invalid_grant"):
+            raise RuntimeError("Kilo device login expired or was denied — tap Kilo Code in /login again")
+        raise RuntimeError(f"Kilo device login failed (HTTP {r.status_code}): {str(d or r.text)[:220]}")
+    token_data = {
+        "provider": "kilo",
+        "access_token": access,
+        "refresh_token": d.get("refresh_token"),
+        "token_type": d.get("token_type", "Bearer"),
+        "expires_at": time.time() + int(d.get("expires_in", 600)),
+        "scope": d.get("scope", KILO_SCOPE),
+        "id_token": None,
+        "account_id": "",
+        "client_id": cfg["client_id"],
+        "user_id": user_id,
+        "updated": time.time(),
+    }
+    all_tokens = _load_all()
+    all_tokens[f"{user_id}:kilo"] = token_data
+    all_tokens[f"{user_id}:default"] = "kilo"
     _save_all(all_tokens)
     f.unlink(missing_ok=True)
     return token_data

@@ -20,7 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def gwmod(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(REPO_ROOT))
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "oauth_data"))
-    for k in ("OAUTH_ENCRYPTION_KEY", "CODEX_CLIENT_ID", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "DATABASE_URL"):
+    for k in ("OAUTH_ENCRYPTION_KEY", "CODEX_CLIENT_ID", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET",
+              "DATABASE_URL", "KILO_CLIENT_ID", "OAUTH_REDIRECT_URI"):
         monkeypatch.delenv(k, raising=False)
     sys.modules.pop("oauth_gateway", None)
     import oauth_gateway
@@ -359,6 +360,74 @@ async def test_opencode_device_flow_and_refresh_and_models(gwmod, monkeypatch):
     assert refreshed["org_id"] == "org-1"
 
 
+# --------------------------------------------------------------------------- Kilo device flow + unavailable providers
+
+def test_kilo_cimd_document_shape(gwmod):
+    """Kilo fetches client_id as a JSON metadata document: it must name itself exactly, declare the
+    device grant, and carry no secret. Served at /oauth/client.json by main.py."""
+    doc = gwmod.kilo_client_metadata()
+    base = gwmod._public_base_url()
+    assert doc["client_id"] == f"{base}/oauth/client.json"
+    assert doc["client_id"] == gwmod.PROVIDERS["kilo"]["client_id"]
+    assert 1 <= len(doc["client_name"]) <= 200
+    assert doc["redirect_uris"] == [f"{base}/oauth/callback"]
+    assert "urn:ietf:params:oauth:grant-type:device_code" in doc["grant_types"]
+    assert "refresh_token" in doc["grant_types"]
+    assert doc["token_endpoint_auth_method"] == "none"
+    assert "client_secret" not in doc
+    assert gwmod.PROVIDERS["kilo"]["token_url"] == "https://uts.kiloapps.io/token"
+    assert gwmod.PROVIDERS["kilo"]["device_url"] == "https://uts.kiloapps.io/device_authorization"
+    assert gwmod.PROVIDERS["kilo"]["models_url"] == "https://ai-gateway.kilo.ai/api/v1/models"
+    assert gwmod.PROVIDERS["kilo"].get("device_flow") is True
+
+
+@pytest.mark.asyncio
+async def test_kilo_device_flow_and_refresh(gwmod, monkeypatch):
+    """Device flow at uts.kiloapps.io; issued_tokens inference token wins over the profile token."""
+    _fake_client(monkeypatch, gwmod, post_map={
+        "device_authorization": [FakeResp({
+            "device_code": "kilo-dev-1", "user_code": "KILO-1234",
+            "verification_uri": "https://uts.kiloapps.io/device",
+            "verification_uri_complete": "https://uts.kiloapps.io/device?user_code=KILO-1234",
+            "expires_in": 600, "interval": 5})],
+        "uts.kiloapps.io/token": [
+            FakeResp({"error": "authorization_pending"}, 400),
+            FakeResp({"access_token": "kilo-inf-1", "token_type": "Bearer", "expires_in": 600,
+                      "scope": "kilo-gateway:inference", "refresh_token": "kilo-rt-1",
+                      "issued_tokens": [{"scope": "kilo-gateway:profile.read", "access_token": "kilo-prof-1"},
+                                        {"scope": "kilo-gateway:inference", "access_token": "kilo-inf-1"}]}),
+            FakeResp({"access_token": "kilo-inf-2", "token_type": "Bearer", "expires_in": 600,
+                      "refresh_token": "kilo-rt-2",
+                      "issued_tokens": [{"scope": "kilo-gateway:inference", "access_token": "kilo-inf-2"}]}),
+        ],
+    })
+    verify_url, user_code = await gwmod.start_kilo_device(81)
+    assert verify_url == "https://uts.kiloapps.io/device" and user_code == "KILO-1234"
+    sent = [d for _u, d in gwmod._seen_data if isinstance(d, dict)]
+    assert sent[0]["client_id"].endswith("/oauth/client.json") and sent[0]["scope"] == "kilo-gateway:inference"
+    assert (await gwmod.poll_kilo_device(81)).get("pending") is True
+    tok = await gwmod.poll_kilo_device(81)
+    assert tok["access_token"] == "kilo-inf-1" and tok["refresh_token"] == "kilo-rt-1"
+    assert gwmod.get_default_provider(81) == "kilo"
+    assert not (gwmod.DATA_DIR / "kilo_device_81.json").exists()
+    # refresh rotates the refresh token and persists the new one
+    all_toks = gwmod._load_all()
+    all_toks["81:kilo"]["expires_at"] = time.time() - 10
+    gwmod._save_all(all_toks)
+    refreshed = await gwmod.get_valid_token(81, "kilo")
+    assert refreshed["access_token"] == "kilo-inf-2" and refreshed["refresh_token"] == "kilo-rt-2"
+    assert gwmod._load_all()["81:kilo"]["refresh_token"] == "kilo-rt-2"
+
+
+def test_kiro_hermes_are_unavailable_not_dead_browser_flows(gwmod):
+    """Kiro has no third-party OAuth and Hermes has no hosted service: start_login must refuse with
+    the explanation instead of building a URL on a NXDOMAIN host (404/name-error in the browser)."""
+    for prov in ("kiro", "hermes"):
+        assert gwmod.PROVIDERS[prov].get("unavailable") is True
+        with pytest.raises(RuntimeError, match="no|not available|only|does not exist"):
+            gwmod.start_login(5, prov, "https://trad.jrockmachine.dpdns.org/oauth/callback")
+
+
 # --------------------------------------------------------------------------- Telegram handlers
 
 @pytest.fixture()
@@ -481,6 +550,66 @@ async def test_telegram_opencode_done_shows_waiting(tgmod, gwmod, monkeypatch):
     q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=67), data="oauth_opencode_done")
     await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
     assert "Still waiting" in captured["text"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_kilo_button_starts_device_login(tgmod, gwmod, monkeypatch):
+    async def fake_start(user_id):
+        return ("https://uts.kiloapps.io/device", "KILO-1234")
+
+    monkeypatch.setattr(gwmod, "start_kilo_device", fake_start)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=68), data="oauth_login:kilo")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "KILO-1234" in captured["text"]
+    buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
+    assert any(b.url and "uts.kiloapps.io/device" in b.url for b in buttons)
+    assert "oauth_kilo_done" in [b.callback_data for b in buttons if b.callback_data]
+
+
+@pytest.mark.asyncio
+async def test_telegram_kilo_done_shows_waiting(tgmod, gwmod, monkeypatch):
+    async def fake_poll(user_id):
+        return {"pending": True, "interval": 5}
+
+    monkeypatch.setattr(gwmod, "poll_kilo_device", fake_poll)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=68), data="oauth_kilo_done")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "Still waiting" in captured["text"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_kiro_hermes_buttons_explain_unavailable(tgmod, gwmod):
+    """Kiro/Hermes menu taps must explain (no URL buttons to dead hosts, no 404 in the browser)."""
+    for pid, needle in (("kiro", "Kiro"), ("hermes", "Hermes")):
+        captured = {}
+
+        async def answer():
+            pass
+
+        async def edit(text, **kw):
+            captured.update(text=text, **kw)
+
+        q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=69), data=f"oauth_login:{pid}")
+        await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+        assert needle in captured["text"] and "not available" in captured["text"]
+        buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
+        assert all(not b.url for b in buttons)
 
 
 @pytest.mark.asyncio

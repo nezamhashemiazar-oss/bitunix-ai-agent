@@ -11,7 +11,12 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 PORT = int(os.getenv("PORT", "8000"))
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Hi! Do /login to connect Codex / GitHub / Opencode / Kilo / Kiro / Hermes.")
+    await update.message.reply_text("Hi! Do /login to connect Codex / GitHub / OpenCode Console / Kilo.")
+
+async def kilo_client_metadata(request):
+    # Kilo OAuth 2.1 CIMD: Kilo fetches this exact URL (the client_id) before any login flow.
+    # Must stay reachable at the bot's public domain — without it Kilo refuses device/browser login.
+    return web.json_response(oauth.kilo_client_metadata())
 
 async def health(request):
     return web.json_response({"ok": True, "providers": list(oauth.PROVIDERS.keys())})
@@ -37,6 +42,7 @@ async def run_web():
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/oauth/callback", oauth_callback)
+    app.router.add_get("/oauth/client.json", kilo_client_metadata)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
@@ -53,7 +59,7 @@ async def main():
     tg_app.add_handler(CommandHandler("start", start_cmd))
     tg_app.add_handler(CommandHandler("login", login_menu))
     tg_app.add_handler(CommandHandler("codex", codex_code_handler))
-    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|opencode_done|codex_device|codex_browser|logout_menu)"))
+    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|opencode_done|kilo_done|codex_device|codex_browser|logout_menu)"))
     tg_app.add_handler(CallbackQueryHandler(on_logout, pattern=r"^oauth_logout:"))
     await tg_app.initialize()
     await tg_app.bot.delete_webhook(drop_pending_updates=True)
