@@ -45,12 +45,23 @@ async def login_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
+async def _edit(q, text, reply_markup=None):
+    """Edit a callback message; if Markdown parsing chokes on a model name (underscores etc.), retry plain."""
+    try:
+        await q.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    except Exception:
+        await q.edit_message_text(text, reply_markup=reply_markup)
+
+
 async def codex_code_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not context.args:
-        await update.message.reply_text("Usage: /codex PASTE_CODE_HERE")
+        await update.message.reply_text(
+            "Usage: /codex PASTE_CODE_HERE\n"
+            "Paste just the code, or the full http://localhost:1455/auth/callback?code=...&state=... URL "
+            "from your address bar (works either way).")
         return
-    code = context.args[0].strip()
+    code = " ".join(context.args).strip()
     if "code=" in code:
         try:
             q = parse_qs(urlparse(code).query)
@@ -81,19 +92,47 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not models:
             await q.edit_message_text(f"Logged in to {default}, but could not list models.")
             return
+        shown = models[:20]
+        context.user_data["oauth_models"] = shown
         kb = []
-        for m in models[:20]:
-            kb.append([InlineKeyboardButton(f"🤖 {m}", callback_data=f"oauth_pick_model:{m}")])
+        for i, m in enumerate(shown):
+            # callback_data is limited to 64 bytes by Telegram: send the INDEX, not the (long) model name.
+            kb.append([InlineKeyboardButton(f"🤖 {m}"[:60], callback_data=f"oauth_pick_model:{i}")])
         kb.append([InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")])
-        text = f"✦ Models for **{default}**:\n\n" + "\n".join(f"• `{m}`" for m in models[:20])
-        await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+        text = f"✦ Models for **{default}**:\n\n" + "\n".join(f"• `{m}`" for m in shown)
+        await _edit(q, text, reply_markup=InlineKeyboardMarkup(kb))
         return
     if data.startswith("oauth_pick_model:"):
-        model = data.split(":", 1)[1]
+        payload = data.split(":", 1)[1]
+        models = context.user_data.get("oauth_models") or []
+        try:
+            model = models[int(payload)]
+        except Exception:
+            model = payload   # old-style button carrying the name itself
         all_tokens = oauth._load_all()
         all_tokens[f"{user_id}:default_model"] = model
         oauth._save_all(all_tokens)
-        await q.edit_message_text(f"✅ Default model set to:\n`{model}`", parse_mode="Markdown")
+        await _edit(q, f"✅ Default model set to:\n`{model}`")
+        return
+    if data == "oauth_github_done":
+        try:
+            res = await oauth.poll_github_device(user_id)
+        except Exception as e:
+            await _edit(q, f"❌ {e}")
+            return
+        if isinstance(res, dict) and res.get("pending"):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ I've approved it — Connect", callback_data="oauth_github_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q, "⏳ Still waiting for approval on GitHub. Approve the code, then tap Connect again.",
+                        reply_markup=kb)
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 My Models", callback_data="oauth_models")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+        ])
+        await _edit(q, "✅ Logged in to GitHub Copilot!\n\nNow pick your default model:", reply_markup=kb)
         return
     if data.startswith("oauth_login:"):
         provider = data.split(":", 1)[1]
@@ -117,6 +156,25 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             except Exception as e:
                 await q.edit_message_text(f"❌ Codex login failed to start: {e}")
+            return
+        if provider == "github":
+            # Copilot DEVICE flow with the built-in public client id — no GITHUB_CLIENT_ID/SECRET in .env.
+            try:
+                verify_url, user_code = await oauth.start_github_device(user_id)
+            except Exception as e:
+                await q.edit_message_text(f"❌ GitHub Copilot login failed to start: {e}")
+                return
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔐 Open GitHub to approve", url=verify_url)],
+                [InlineKeyboardButton("✅ I've approved it — Connect", callback_data="oauth_github_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q,
+                        "**GitHub Copilot Login (device flow — no client id in .env)**\n\n"
+                        "1. Tap **🔐 Open GitHub to approve**\n"
+                        f"2. Enter this code: `{user_code}`\n"
+                        "3. Tap **✅ I've approved it — Connect** below",
+                        reply_markup=kb)
             return
         url, state = oauth.start_login(user_id, provider, REDIRECT_URI)
         kb = InlineKeyboardMarkup([

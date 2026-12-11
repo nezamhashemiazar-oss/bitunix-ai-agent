@@ -2,6 +2,12 @@
 
 No vendor SDK needed: talks to the APIs over plain httpx (works on Termux/Android, no Rust packages).
 Providers: openai, deepseek, openrouter, dashscope (Alibaba Model Studio / Qwen), anthropic, custom (any OpenAI-compatible URL).
+Plus the OAuth-gateway providers (login once in chat/the web gateway — see agent/oauth.py, no key/client id in .env):
+  codex    ChatGPT/Codex subscription, Responses API at chatgpt.com/backend-api/codex (token from the OAuth connection)
+  copilot  GitHub Copilot subscription, OpenAI-compatible at api.githubcopilot.com (token from the OAuth connection)
+  gateway  any local/remote gateway you logged into elsewhere (9Router default http://127.0.0.1:20128/v1); key optional
+Any other provider name WITH an LLM_BASE_URL is treated as `custom` instead of crashing — gateways invent names
+(9router, my-router, ...) and the agent should just use the URL.
 
 FIXED:
 - /models failing does NOT mean chat is broken (DeepSeek/custom URL fix)
@@ -32,7 +38,24 @@ PROVIDERS = {
     "dashscope": {"base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus"},
     "anthropic": {"base_url": "https://api.anthropic.com", "model": "claude-sonnet-4-5"},
     "custom": {"base_url": None, "model": ""},
+    # OAuth-gateway providers (agent/oauth.py owns the login + token storage; here is just the wire format):
+    "codex": {"base_url": "https://chatgpt.com/backend-api/codex", "model": "gpt-5-codex", "transport": "responses"},
+    "copilot": {"base_url": "https://api.githubcopilot.com", "model": "gpt-4o"},
+    "gateway": {"base_url": "http://127.0.0.1:20128/v1", "model": "auto"},
 }
+
+PROVIDER_ALIASES = {
+    "chatgpt": "codex", "chatgpt-codex": "codex", "openai-codex": "codex",
+    "github-copilot": "copilot", "github": "copilot",
+    "9router": "gateway", "router": "gateway", "local-gateway": "gateway",
+}
+
+# Reasoning/Codex models reject `temperature` (and `max_tokens`) on chat-completions style APIs — sending them
+# was the classic "codex provider error". Detect by model name (also behind gateways: "codex/gpt-5-codex").
+_REASONING_PREFIXES = ("gpt-5", "codex", "o1", "o3", "o4")
+def _is_reasoning_model(model: str | None) -> bool:
+    m = (model or "").lower().rsplit("/", 1)[-1]
+    return any(m.startswith(p) for p in _REASONING_PREFIXES)
 
 AUTO_NAMES = {"auto", "autosetmodelbykey", "auto_set_model_by_key", "auto-set-model-by-key"}
 _SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "image", "moderation",
@@ -67,15 +90,27 @@ def _classify_error(msg: str) -> str:
     return "unknown"
 
 class LLM:
-    def __init__(self, provider: str, api_key: str, model: str = "", base_url: str | None = None, temperature: float = 0.2):
-        provider = provider.lower()
+    def __init__(self, provider: str, api_key: str, model: str = "", base_url: str | None = None, temperature: float = 0.2,
+                 account_id: str = "", token_provider=None):
+        # token_provider: async () -> str, kept fresh by the OAuth layer (codex refresh / copilot exchange).
+        # api_key may be "" for gateway/local providers and OAuth connections — construction must not crash.
+        provider = PROVIDER_ALIASES.get((provider or "").strip().lower(), (provider or "").strip().lower())
         if provider not in PROVIDERS:
-            raise ValueError(f"LLM_PROVIDER must be one of {list(PROVIDERS)}")
+            if base_url:
+                log.warning("LLM_PROVIDER=%r is not built in; using it as 'custom' with LLM_BASE_URL=%s", provider, base_url)
+                provider = "custom"
+            else:
+                raise ValueError(f"LLM_PROVIDER={provider!r} must be one of {sorted(PROVIDERS)} "
+                                 f"(or set LLM_BASE_URL to use any gateway, e.g. a 9Router/Codex URL)")
         self.provider = provider
+        self.account_id = account_id or ""
+        self._token_provider = token_provider
+        self.transport = PROVIDERS[provider].get("transport") or ("anthropic" if provider == "anthropic" else "openai")
         # LLM_MODEL=auto (or AutoSetModelByKey): read the endpoint's /models with this key and use the first
         # model that answers a tool call; on a model/quota error it moves to the next one by itself.
-        self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider != "anthropic"
-        self.model = "" if self.auto else (model or PROVIDERS[provider]["model"])
+        # (Not for anthropic/codex: anthropic has no /models chat probe here, codex backend has no /models at all.)
+        self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider not in ("anthropic", "codex")
+        self.model = "" if self.auto else (str(model or "").strip() or PROVIDERS[provider]["model"])
         self._bad_until: dict[str, float] = {}
         self._probing = False
         self._pick_lock: asyncio.Lock | None = None
@@ -89,7 +124,37 @@ class LLM:
             self.timeout = float(os.getenv("LLM_TIMEOUT_SEC", "") or (60 if self.auto else 120))
         except ValueError:
             self.timeout = 60.0 if self.auto else 120.0
-        self.client = _HttpAnthropic(self) if provider == "anthropic" else _HttpOpenAI(self)
+        self.client = (_HttpAnthropic(self) if self.transport == "anthropic"
+                       else _HttpResponses(self) if self.transport == "responses" else _HttpOpenAI(self))
+
+    async def _auth_headers(self, extra: dict | None = None) -> dict:
+        """Bearer token (fresh from the OAuth connection when there is one). An EMPTY key sends no header at
+        all: local gateways (9Router & friends) 401 on a bare 'Bearer ' header."""
+        token = self.api_key or ""
+        if self._token_provider is not None:
+            try:
+                token = await self._token_provider() or token
+            except Exception as e:  # noqa: BLE001 - a dead connection must say so, not silently use a stale token
+                raise RuntimeError(f"OAuth connection for provider '{self.provider}' could not refresh its token "
+                                   f"({str(e)[:200]}). Log in again: oauth login {self.provider}") from e
+        if self.provider == "anthropic":
+            headers = {"anthropic-version": "2023-06-01"}
+            if token:
+                if token.startswith(("sk-ant-oat", "sk-ant-at")):   # Claude subscription OAuth token
+                    headers.update({"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})
+                else:
+                    headers["x-api-key"] = token
+        else:
+            headers = {}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            if self.provider == "codex" and self.account_id:
+                headers["ChatGPT-Account-Id"] = self.account_id
+            if self.provider == "copilot":
+                headers.update({"X-GitHub-Api-Version": "2025-04-01", "x-initiator": "user"})
+        if extra:
+            headers.update(extra)
+        return headers
 
     # One LLM request at a time across chats and scheduled tasks (LLM_MAX_CONCURRENCY, default 1),
     # so parallel tasks don't burst past a provider's per-minute limit.
@@ -142,12 +207,16 @@ class LLM:
 
     async def chat(self, system: str, messages: list[dict], tools: list[dict]) -> dict:
         """Returns {'content': str, 'tool_calls': [{'id','name','arguments'}], 'raw_assistant': openai-format message}"""
-        if self.provider == "anthropic":
+        if self.transport == "anthropic":
             return await self._anthropic(system, messages, tools)
+        if self.transport == "responses":
+            return await self._responses(system, messages, tools)
         return await self._openai(system, messages, tools)
 
     # ------------------------------------------------------------------ OpenAI-compatible
     async def list_models(self) -> list[str]:
+        if self.transport == "responses":
+            return [self.model] if self.model else []
         base = self.base_url
         if base.endswith("/chat/completions"):
             base = base[:-len("/chat/completions")]
@@ -165,8 +234,9 @@ class LLM:
             if self.provider == "custom" and not base.rstrip("/").endswith("/v1"):
                 candidates.insert(0, base.rstrip("/") + "/v1/models")
             last_err = None
+            headers = await self._auth_headers()
             for url in candidates:
-                r = await c.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
+                r = await c.get(url, headers=headers)
                 if r.status_code in (401, 403):
                     raise RuntimeError(f"LLM HTTP {r.status_code} on /models: INVALID API KEY - check key, not model")
                 if r.status_code < 400:
@@ -194,6 +264,9 @@ class LLM:
         self._bad_until[mid] = time.time() + cd
 
     async def pick_model(self) -> str:
+        if self.transport == "responses":
+            self.model = self.model or PROVIDERS[self.provider]["model"]
+            return self.model
         try:
             listed = await self.list_models()
         except Exception as e:  # noqa: BLE001
@@ -284,8 +357,9 @@ class LLM:
         raise RuntimeError("LLM auto model: several models failed in a row")
 
     async def _openai_once(self, system, messages, tools):
-        kw: dict[str, Any] = {"model": self.model, "messages": [{"role": "system", "content": system}] + messages,
-                              "temperature": self.temperature}
+        kw: dict[str, Any] = {"model": self.model, "messages": [{"role": "system", "content": system}] + messages}
+        if not _is_reasoning_model(self.model):   # codex/gpt-5/o-series: temperature is rejected -> omit it
+            kw["temperature"] = self.temperature
         if tools:
             kw["tools"] = [{"type": "function", "function": t} for t in tools]
             kw["tool_choice"] = "auto"
@@ -303,6 +377,20 @@ class LLM:
             raw["tool_calls"] = [{"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"}}
                                  for tc in m.tool_calls]
         return {"content": m.content or "", "tool_calls": calls, "raw_assistant": raw}
+
+    # ------------------------------------------------------------------ Responses API (Codex / ChatGPT subscription)
+    async def _responses(self, system, messages, tools):
+        r = await self.client.responses.create(
+            model=self.model or PROVIDERS[self.provider]["model"],
+            instructions=system,
+            input=_to_responses_input(messages),
+            tools=[{"type": "function", "name": t["name"], "description": t.get("description", ""),
+                    "parameters": t.get("parameters") or {"type": "object", "properties": {}}, "strict": False}
+                   for t in tools] or None,
+            tool_choice="auto" if tools else None,
+            store=False,
+        )
+        return _from_responses(r)
 
     # ------------------------------------------------------------------ Anthropic
     async def _anthropic(self, system, messages, tools):
@@ -340,6 +428,61 @@ class LLM:
             raw["tool_calls"] = raw_calls
         return {"content": text, "tool_calls": calls, "raw_assistant": raw}
 
+def _to_responses_input(messages: list[dict]) -> list[dict]:
+    """Internal chat history -> Responses API input items (function_call / function_call_output)."""
+    items: list[dict] = []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "tool":
+            items.append({"type": "function_call_output", "call_id": m.get("tool_call_id") or "",
+                          "output": content if isinstance(content, str) else json.dumps(content, default=str)})
+        elif role == "assistant":
+            if content:
+                items.append({"type": "message", "role": "assistant",
+                              "content": [{"type": "output_text", "text": str(content)}]})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                items.append({"type": "function_call", "call_id": tc.get("id") or "",
+                              "name": fn.get("name") or "", "arguments": fn.get("arguments") or "{}"})
+        elif role == "user":
+            text = content if isinstance(content, str) else " ".join(
+                str(p.get("text", "")) for p in content if isinstance(p, dict)) if isinstance(content, list) else str(content or "")
+            items.append({"role": "user", "content": [{"type": "input_text", "text": text}]})
+    return items
+
+
+def _from_responses(r) -> dict:
+    """Responses-API result (attribute object from _ns, or dict) -> the internal chat() shape."""
+    output = (r.output if hasattr(r, "output") else (r.get("output") if isinstance(r, dict) else [])) or []
+    text, calls, raw_calls = "", [], []
+    for item in output:
+        itype = getattr(item, "type", None) or (item.get("type") if isinstance(item, dict) else None)
+        if itype == "function_call":
+            g = (lambda k: getattr(item, k, None)) if not isinstance(item, dict) else (lambda k: item.get(k))
+            args_raw = g("arguments") or "{}"
+            try:
+                args = json.loads(args_raw) if isinstance(args_raw, str) else (args_raw or {})
+            except (TypeError, ValueError):
+                args = {"_raw": args_raw}
+            cid = g("call_id") or g("id") or f"call_{len(calls)}"
+            calls.append({"id": cid, "name": g("name") or "", "arguments": args})
+            raw_calls.append({"id": cid, "type": "function",
+                              "function": {"name": g("name") or "", "arguments": args_raw if isinstance(args_raw, str) else json.dumps(args)}})
+        elif itype in ("message", None):
+            content = getattr(item, "content", None) if not isinstance(item, dict) else item.get("content")
+            for part in content or []:
+                ptext = getattr(part, "text", None) if not isinstance(part, dict) else part.get("text")
+                if ptext:
+                    text += ptext
+    if not text and isinstance(r, dict) and r.get("output_text"):
+        text = str(r["output_text"])
+    raw = {"role": "assistant", "content": text}
+    if raw_calls:
+        raw["tool_calls"] = raw_calls
+    return {"content": text, "tool_calls": calls, "raw_assistant": raw}
+
+
 def _parse_body(text: str) -> dict:
     """Plain JSON, or what some routers send instead: a JSON object followed by extra data,
     or a stream of SSE 'data:' chunks (assembled into one chat completion)."""
@@ -351,10 +494,41 @@ def _parse_body(text: str) -> dict:
     if t.startswith("{"):
         try:
             obj, _ = json.JSONDecoder().raw_decode(t)
-            if isinstance(obj, dict) and ("choices" in obj or "content" in obj):
+            if isinstance(obj, dict) and ("choices" in obj or "content" in obj or "output" in obj):
                 return obj
         except json.JSONDecodeError:
             pass
+    # Responses-API SSE stream (Codex backend): the completed event carries the full response/output.
+    completed: dict | None = None
+    sse_text, sse_calls = "", {}
+    for line in t.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            ev = json.loads(payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(ev, dict):
+            continue
+        etype = str(ev.get("type") or "")
+        if etype in ("response.completed", "response.incomplete") and isinstance(ev.get("response"), dict):
+            completed = ev["response"]
+        elif etype == "response.output_text.delta":
+            sse_text += str(ev.get("delta") or "")
+        elif etype == "response.output_item.done" and isinstance(ev.get("item"), dict):
+            item = ev["item"]
+            if item.get("type") == "function_call":
+                idx = item.get("call_id") or item.get("id") or f"call_{len(sse_calls)}"
+                sse_calls[idx] = item
+    if completed is not None:
+        return completed
+    if sse_text or sse_calls:
+        return {"output": ([{"type": "message", "content": [{"type": "output_text", "text": sse_text}]}] if sse_text else [])
+                + list(sse_calls.values())}
     content, calls, base = "", {}, {}
     for line in t.splitlines():
         line = line.strip()
@@ -410,17 +584,60 @@ class _HttpOpenAI:
     async def _create(self, **kw):
         llm = self._llm
         url = llm.base_url if llm.base_url.endswith("/chat/completions") else llm.base_url + "/chat/completions"
-        headers = {"Authorization": f"Bearer {llm.api_key}", "Content-Type": "application/json"}
-        if llm.provider == "openrouter":
-            headers.update({"HTTP-Referer": "https://github.com/bitunix-ai-agent", "X-Title": "Bitunix AI Agent"})
+        extra = {"HTTP-Referer": "https://github.com/bitunix-ai-agent", "X-Title": "Bitunix AI Agent"} if llm.provider == "openrouter" else None
+        headers = await llm._auth_headers(extra)
+        headers["Content-Type"] = "application/json"
+        # Reasoning/codex models behind any gateway: never send temperature/max_tokens (rejected with a 400,
+        # the classic codex-provider error). If a gateway still complains about a param, drop it and retry once.
+        if _is_reasoning_model(kw.get("model")):
+            kw.pop("temperature", None); kw.pop("max_tokens", None); kw.pop("max_completion_tokens", None)
         kw.setdefault("stream", False)
-        d = await llm._post(url, headers, kw)
+        try:
+            d = await llm._post(url, headers, kw)
+        except RuntimeError as e:
+            msg = str(e).lower()
+            drop = [p for p in ("temperature", "tool_choice", "max_tokens", "max_completion_tokens", "stream")
+                    if p in kw and p in msg]
+            if "llm http 400" not in msg or not drop:
+                raise
+            for p in drop:
+                kw.pop(p, None)
+            log.warning("LLM gateway rejected %s for model %s; retrying without it", drop, kw.get("model"))
+            d = await llm._post(url, headers, kw)
         for ch in d.get("choices", []):
             ch.setdefault("message", {}).setdefault("tool_calls", None)
             ch["message"].setdefault("content", None)
             for tc in ch["message"].get("tool_calls") or []:
                 tc.setdefault("function", {}).setdefault("arguments", "{}")
         return _ns(d)
+
+class _HttpResponses:
+    """OpenAI Responses API as used by the Codex backend (chatgpt.com/backend-api/codex/responses):
+    instructions + input items in, output items (message / function_call) out."""
+
+    def __init__(self, llm: LLM):
+        self.responses = _NS(create=self._create)
+        self._llm = llm
+
+    async def _create(self, **kw):
+        llm = self._llm
+        url = llm.base_url if llm.base_url.endswith("/responses") else llm.base_url.rstrip("/") + "/responses"
+        headers = await llm._auth_headers({"OpenAI-Beta": "responses=experimental", "originator": "codex_cli_rs",
+                                           "Content-Type": "application/json"})
+        body = {k: v for k, v in kw.items() if v is not None}
+        body.setdefault("stream", False)
+        try:
+            d = await llm._post(url, headers, body)
+        except RuntimeError as e:
+            # Some codex-flavoured gateways 400 on `store`/`tool_choice`; drop-and-retry once like chat path.
+            drop = [p for p in ("store", "tool_choice") if p in body and p in str(e).lower()]
+            if not drop:
+                raise
+            for p in drop:
+                body.pop(p, None)
+            d = await llm._post(url, headers, body)
+        return _ns(d)
+
 
 class _HttpAnthropic:
     def __init__(self, llm: LLM):
@@ -430,7 +647,8 @@ class _HttpAnthropic:
     async def _create(self, **kw):
         llm = self._llm
         url = llm.base_url + ("" if llm.base_url.endswith("/v1/messages") else "/v1/messages")
-        headers = {"x-api-key": llm.api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
+        headers = await llm._auth_headers()
+        headers["Content-Type"] = "application/json"
         if not kw.get("tools"):
             kw.pop("tools", None)
         d = await llm._post(url, headers, kw)

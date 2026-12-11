@@ -16,7 +16,9 @@ HELP = ("Talk to me in plain language, e.g.\n"
         "• long BTC 100 USDT margin 10x, SL 2%, TP 4%\n"
         "• analyze ETH on 4h\n• close half my SOL\n• alert me if BTC hits 70000\n"
         "• every hour, scan funding and tell me extremes\n\n"
-        "/status  account overview\n/positions  open positions\n/dryrun on|off\n/kill  pause new trades\n/reset  new conversation")
+        "/status  account overview\n/positions  open positions\n/dryrun on|off\n/kill  pause new trades\n/reset  new conversation\n"
+        "/gateway  web login with Telegram + Add Connection (Codex/Copilot/gateway brains, no client id in .env)\n"
+        "oauth login codex   connect a ChatGPT/Codex subscription right here (no key/client id needed)")
 
 
 def chunks(text: str, n: int = 4000):
@@ -29,6 +31,8 @@ class TelegramInterface:
         self.agent = agent
         self.allowed = set(allowed)
         self.ready = False
+        self._new_owner: str | None = None      # telegram id just claimed as owner (first-ever user), told once in _run/start
+        self._last_poll_err = 0.0
         self._task: asyncio.Task | None = None
         b = Application.builder().token(token).connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(20)
         b = b.get_updates_connect_timeout(20).get_updates_read_timeout(40)
@@ -51,7 +55,9 @@ class TelegramInterface:
         self.app.add_handler(CommandHandler("kill", self.cmd("Turn the kill switch ON (pause new positions) and show risk status.")))
         self.app.add_handler(CommandHandler("dryrun", self.dryrun))
         self.app.add_handler(CommandHandler("reset", self.cmd("/reset")))
-        for c in ("set", "settings", "restart"):
+        self.app.add_handler(CommandHandler("gateway", self.gateway_link))
+        self.app.add_handler(CommandHandler("login", self.gateway_link))
+        for c in ("set", "settings", "restart", "oauth"):
             self.app.add_handler(CommandHandler(c, self.on_text))
         self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_text))
         agent.add_notifier(self.notify)
@@ -76,11 +82,41 @@ class TelegramInterface:
             await update.message.reply_text(f"Not authorized. Your id: {update.effective_user.id}")
             return
         self.agent.db.register_chat(f"tg:{update.effective_chat.id}", "telegram", str(update.effective_chat.id))
-        await update.message.reply_text(f"{self.agent.settings.agent_name} online.\n\n{HELP}")
+        owner_note = ""
+        if getattr(self, "_new_owner", None):
+            owner_note = f"You're my owner now (Telegram id {self._new_owner}) — saved automatically, no .env needed. Only you can use me.\n\n"
+            self._new_owner = None
+        await update.message.reply_text(f"{self.agent.settings.agent_name} online.\n\n{owner_note}{HELP}")
 
     async def show_id(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         uid = update.effective_user.id
-        await update.message.reply_text(f"Your Telegram user ID is {uid}\nPut it in .env as TELEGRAM_ALLOWED_USER_IDS={uid}")
+        await update.message.reply_text(
+            f"Your Telegram user ID is {uid}\n"
+            "No .env needed: the first person who messages me (or logs in at /gateway with Telegram) becomes my owner automatically.")
+
+    def _gateway_url(self) -> str:
+        s = self.agent.settings
+        url = (getattr(s, "public_url", "") or os.getenv("PUBLIC_URL") or "").strip().rstrip("/")
+        if not url and os.getenv("RAILWAY_PUBLIC_DOMAIN"):
+            url = f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}"
+        return f"{url}/gateway" if url else ""
+
+    async def gateway_link(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        """Telegram OAuth = the Login Widget on the web gateway: the same Telegram account, verified with this
+        bot's token — no Telegram client_id/secret to create or paste into .env."""
+        if not self.ok(update):
+            await update.message.reply_text(f"Not authorized. Your id: {update.effective_user.id}")
+            return
+        url = self._gateway_url()
+        if url:
+            await update.message.reply_text(
+                f"Web gateway (login with Telegram + Add Connection buttons for Codex/Copilot/gateway — no client ids in .env):\n{url}\n\n"
+                "Or stay here: 'oauth login codex' / 'oauth login copilot' / 'oauth gateway add <base_url>'.")
+        else:
+            await update.message.reply_text(
+                "The web gateway runs on this agent's HTTP API (API_HOST/API_PORT). To get a Telegram-login link, "
+                "set PUBLIC_URL=https://your-domain (Railway: your public domain works automatically) and restart.\n"
+                "Meanwhile, right here: 'oauth login codex', 'oauth login copilot', or 'oauth gateway add <base_url>'.")
 
     def cmd(self, prompt: str):
         async def h(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

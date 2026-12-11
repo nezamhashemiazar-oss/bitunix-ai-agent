@@ -25,17 +25,13 @@ async def oauth_callback(request):
         return web.Response(text=f"❌ Login failed: {error}", status=400)
     if not code or not state:
         return web.Response(text="❌ Missing code/state", status=400)
-    last_err = "unknown"
-    for provider in oauth.PROVIDERS:
-        if provider == "codex":
-            continue
-        try:
-            user_id, prov = await oauth.handle_callback(provider, code, state)
-            return web.Response(text=f"✅ Logged in to {prov}! Go back to Telegram.", status=200)
-        except Exception as e:
-            last_err = str(e)
-            continue
-    return web.Response(text=f"❌ Login failed: {last_err}", status=400)
+    try:
+        # exchange_code routes by the pending file that owns this state (the old loop tried every
+        # provider with every code and could burn a single-use code on the wrong token endpoint).
+        user_id, prov = await oauth.exchange_code(state, code)
+        return web.Response(text=f"✅ Logged in to {prov}! Go back to Telegram.", status=200)
+    except Exception as e:
+        return web.Response(text=f"❌ Login failed: {e}", status=400)
 
 async def run_web():
     app = web.Application()
@@ -57,7 +53,7 @@ async def main():
     tg_app.add_handler(CommandHandler("start", start_cmd))
     tg_app.add_handler(CommandHandler("login", login_menu))
     tg_app.add_handler(CommandHandler("codex", codex_code_handler))
-    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|logout_menu)"))
+    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|logout_menu)"))
     tg_app.add_handler(CallbackQueryHandler(on_logout, pattern=r"^oauth_logout:"))
     await tg_app.initialize()
     await tg_app.bot.delete_webhook(drop_pending_updates=True)

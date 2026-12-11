@@ -133,14 +133,24 @@ Talk to it in Telegram or Slack:
 | You say | It does |
 |---|---|
 | `set LLM_PROVIDER=deepseek` then `set LLM_API_KEY=sk-...` | sets its brain (works even before it has an LLM) |
+| `oauth login codex`, then paste the localhost redirect back (`oauth codex <url>`) | ChatGPT/Codex subscription brain — built-in OAuth client, **no client id/key in .env** |
+| `oauth login copilot` → `oauth copilot done` | GitHub Copilot subscription brain (device flow, no client id in .env) |
+| `oauth gateway add http://127.0.0.1:20128/v1` | any gateway you already logged into (9Router etc.); key optional |
+| `/gateway` in Telegram, or open `https://your-domain/gateway` | web OAuth gateway: **Login with Telegram** + Add Connection buttons (same connections) |
 | `set BITUNIX_API_KEY=...`, `set DRY_RUN=false`, `settings`, `restart` | any setting, stored in data/agent.db |
 | "learn this skill: ..." / "install the skill at <url>" | saves a markdown skill, follows it when relevant |
 | "add the MCP server https://host/mcp with token X" / "add MCP: npx -y @modelcontextprotocol/server-filesystem /sdcard" | connects it, its tools become J-Rock's tools |
 | "make a tool that ..." | writes a Python tool, loads it, tests it |
 | "review your code", "fix the bug in X", "clone github.com/me/app and fix its tests" | reads, edits, runs tests, commits and pushes |
 
-The first person who messages the bot becomes its owner (allow-list saved automatically).
-The HTTP API refuses remote requests until you `set API_TOKEN=...` because it can run code.
+The first person who messages the bot (or logs in at `/gateway` with Telegram) becomes its owner (allow-list saved automatically).
+The HTTP API refuses remote requests until you `set API_TOKEN=...` because it can run code — or log in with
+Telegram at `/gateway` once and a token is created and stored for you (no .env editing).
+OAuth brains (`LLM_PROVIDER=codex|copilot|gateway`) need **no client id in .env**: the public Codex/Copilot OAuth
+clients are built in, exactly like a gateway dashboard's "Add Connection". `CODEX_CLIENT_ID` /
+`GITHUB_COPILOT_CLIENT_ID` exist only as optional overrides. (The standalone top-level gateway bot in
+`main.py`/`oauth_gateway.py`/`telegram_oauth.py` shares the same built-ins; its GitHub provider is Copilot
+device-flow, and `OAUTH_ENCRYPTION_KEY` should be set on ephemeral hosts.)
 On Railway, set `DATABASE_URL` (Neon/Postgres) or attach a Volume at `/app/data` so settings, skills and MCP servers
 survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (Railway then redeploys).
 

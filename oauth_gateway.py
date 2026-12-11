@@ -9,19 +9,52 @@ import asyncio
 from pathlib import Path
 from urllib.parse import urlencode, parse_qs
 import httpx
-from cryptography.fernet import Fernet
+
+try:  # optional at import time: without cryptography the bot still runs (tokens kept as plain JSON + a loud warning)
+    from cryptography.fernet import Fernet
+except Exception:  # noqa: BLE001
+    Fernet = None  # type: ignore[assignment]
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "oauth_data"))
 DATA_DIR.mkdir(exist_ok=True)
 
-FERNET_KEY = os.getenv("OAUTH_ENCRYPTION_KEY", "")
-if FERNET_KEY:
+
+def _load_fernet():
+    """Encryption key that SURVIVES restarts.
+
+    Old bug: a fresh random key was generated on every boot when OAUTH_ENCRYPTION_KEY was unset/invalid,
+    so every previously stored token became undecryptable after the next deploy (silent logout of all
+    providers). Now: env key wins; otherwise a generated key is persisted in oauth_data/.fernet_key.
+    On ephemeral hosts (Railway without a volume) set OAUTH_ENCRYPTION_KEY explicitly — see .env.example.
+    """
+    if Fernet is None:
+        print("WARNING: cryptography not installed — OAuth tokens will be stored UNENCRYPTED (pip install cryptography)")
+        return None
+    env_key = (os.getenv("OAUTH_ENCRYPTION_KEY", "") or "").strip()
+    if env_key:
+        try:
+            return Fernet(env_key.encode())
+        except Exception:
+            print("WARNING: OAUTH_ENCRYPTION_KEY is not a valid Fernet key — falling back to the stored key file "
+                  "(oauth_data/.fernet_key). Generate one: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\"")
+    key_file = DATA_DIR / ".fernet_key"
     try:
-        fernet = Fernet(FERNET_KEY.encode())
-    except Exception:
-        fernet = Fernet(Fernet.generate_key())
-else:
-    fernet = Fernet(Fernet.generate_key())
+        if key_file.exists():
+            return Fernet(key_file.read_text().strip().encode())
+        key = Fernet.generate_key()
+        key_file.write_bytes(key)
+        try:
+            key_file.chmod(0o600)
+        except Exception:
+            pass
+        print(f"OAuth: generated encryption key stored in {key_file} (set OAUTH_ENCRYPTION_KEY to pin it across redeploys)")
+        return Fernet(key)
+    except Exception as e:
+        print(f"WARNING: could not load/store encryption key ({e}) — tokens will be stored unencrypted")
+        return None
+
+
+fernet = _load_fernet()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 _pg_pool = None
@@ -43,16 +76,27 @@ async def _pg():
     return _pg_pool if _pg_pool else None
 
 def _enc(d):
+    if fernet is None:
+        return json.dumps(d)
     return fernet.encrypt(json.dumps(d).encode()).decode()
 
+_warned_decrypt = False
+
 def _dec(s):
-    try:
-        return json.loads(fernet.decrypt(s.encode()).decode())
-    except Exception:
+    global _warned_decrypt
+    if fernet is not None:
         try:
-            return json.loads(s)
+            return json.loads(fernet.decrypt(s.encode()).decode())
         except Exception:
-            return {}
+            if isinstance(s, str) and s.startswith("gAAAA") and not _warned_decrypt:
+                _warned_decrypt = True
+                print("OAuth WARNING: a stored token could not be decrypted (OAUTH_ENCRYPTION_KEY changed or "
+                      "the key file was lost) — that user must log in again. Other tokens are unaffected.")
+            # fall through to the legacy plain-JSON path below
+    try:
+        return json.loads(s)
+    except Exception:
+        return {}
 
 def _load_all():
     f = DATA_DIR / "tokens.json"
@@ -82,7 +126,7 @@ def _save_all(all_tokens):
             out[k] = _enc(v) if isinstance(v, dict) else v
     f.write_text(json.dumps(out))
     try:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         if loop.is_running():
             asyncio.create_task(_save_neon(all_tokens))
     except Exception:
@@ -104,13 +148,19 @@ async def _save_neon(all_tokens):
     except Exception as e:
         print(f"Neon save failed: {e}")
 
+# Built-in PUBLIC OAuth client ids (the same trick every gateway dashboard uses for "Add Connection" /
+# "Sign in with X": the official apps ship their client id in the binary, so the user never puts one in .env).
+# CODEX_CLIENT_ID / GITHUB_CLIENT_ID env vars remain as OPTIONAL overrides.
+CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrengo"   # Muse (was mistyped "...hrann" — login always failed)
+COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"        # VS Code GitHub Copilot app (device flow, no secret needed)
+
 PROVIDERS = {
     "codex": {
         "name": "Codex (ChatGPT)",
         "emoji": "🌀",
         "auth_url": "https://auth.openai.com/oauth/authorize",
         "token_url": "https://auth.openai.com/oauth/token",
-        "client_id": os.getenv("CODEX_CLIENT_ID", "app_EMoamEEZ73f0CKXaXp7hrann"),
+        "client_id": os.getenv("CODEX_CLIENT_ID", "") or CODEX_CLIENT_ID_DEFAULT,
         "scope": "openid profile email offline_access",
         "audience": "https://api.openai.com/v1",
         "api_base": "https://chatgpt.com/backend-api/codex",
@@ -118,16 +168,20 @@ PROVIDERS = {
         "use_pkce": True,
     },
     "github": {
-        "name": "GitHub",
+        # GitHub Copilot via DEVICE flow with the built-in client id — no GITHUB_CLIENT_ID/SECRET in .env.
+        # (The old custom-OAuth-app + models.github.ai route needed both env vars AND a PAT-shaped token.)
+        "name": "GitHub Copilot",
         "emoji": "🐙",
-        "auth_url": "https://github.com/login/oauth/authorize",
+        "auth_url": "https://github.com/login/device",
         "token_url": "https://github.com/login/oauth/access_token",
-        "client_id": os.getenv("GITHUB_CLIENT_ID", ""),
-        "client_secret": os.getenv("GITHUB_CLIENT_SECRET", ""),
-        "scope": "read:user user:email repo",
-        "api_base": "https://models.github.ai/inference",
-        "models_url": "https://models.github.ai/catalog/models",
+        "device_url": "https://github.com/login/device/code",
+        "client_id": os.getenv("GITHUB_CLIENT_ID", "") or COPILOT_CLIENT_ID_DEFAULT,
+        "client_secret": os.getenv("GITHUB_CLIENT_SECRET", ""),   # only used if you override with your OWN OAuth app
+        "scope": "read:user",
+        "api_base": "https://api.githubcopilot.com",
+        "models_url": "https://api.githubcopilot.com/models",
         "use_pkce": False,
+        "device_flow": True,
     },
     "kilo": {
         "name": "Kilo Code",
@@ -205,6 +259,8 @@ def _pkce():
 
 def start_login(user_id, provider, redirect_uri):
     cfg = PROVIDERS[provider]
+    if cfg.get("device_flow"):
+        raise RuntimeError("This provider uses device login (start_github_device), not a browser redirect")
     state = secrets.token_urlsafe(24)
     verifier = None
     challenge = None
@@ -234,6 +290,36 @@ def start_login(user_id, provider, redirect_uri):
         params["allow_signup"] = "true"
     return f"{cfg['auth_url']}?{urlencode(params)}", state
 
+def _jwt_claims(token):
+    try:
+        payload = str(token or "").split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload.encode()))
+    except Exception:
+        return {}
+
+
+def _account_id_from_tokens(access_token, id_token=""):
+    for tok in (id_token, access_token):
+        auth = _jwt_claims(tok).get("https://api.openai.com/auth") if tok else None
+        if isinstance(auth, dict) and auth.get("chatgpt_account_id"):
+            return str(auth["chatgpt_account_id"])
+        c = _jwt_claims(tok) if tok else {}
+        if isinstance(c, dict) and c.get("chatgpt_account_id"):
+            return str(c["chatgpt_account_id"])
+    return ""
+
+
+def _pending_provider(pending_file, fallback):
+    """pending_{user_id}_{provider}.json — the PROVIDER comes from the file that actually owns this state,
+    not from whoever happens to ask (main.py used to try every provider with every code)."""
+    try:
+        prov = pending_file.stem.split("_", 2)[2]
+        return prov if prov in PROVIDERS else fallback
+    except Exception:
+        return fallback
+
+
 async def handle_callback(provider, code, state, user_id_hint=None):
     pending_file = None
     user_id = user_id_hint
@@ -252,6 +338,7 @@ async def handle_callback(provider, code, state, user_id_hint=None):
     if not pending_file:
         raise RuntimeError("State not found or expired, start login again")
     pending = json.loads(pending_file.read_text())
+    provider = _pending_provider(pending_file, provider)
     cfg = PROVIDERS[provider]
     data = {
         "grant_type": "authorization_code",
@@ -281,6 +368,7 @@ async def handle_callback(provider, code, state, user_id_hint=None):
         "expires_at": time.time() + int(d.get("expires_in", 3600)) if d.get("expires_in") else 0,
         "scope": d.get("scope", ""),
         "id_token": d.get("id_token"),
+        "account_id": _account_id_from_tokens(d.get("access_token"), d.get("id_token")),
         "user_id": user_id,
         "updated": time.time(),
     }
@@ -291,10 +379,59 @@ async def handle_callback(provider, code, state, user_id_hint=None):
     pending_file.unlink(missing_ok=True)
     return user_id, provider
 
+
+async def exchange_code(state, code):
+    """Finish a login by (state, code) alone — used by oauth_callback.py and main.py's /oauth/callback.
+    Routes to whichever provider actually started this login (pending_* browser flow or codex manual flow).
+    Returns (user_id, provider)."""
+    for f in DATA_DIR.glob("pending_*.json"):
+        try:
+            if json.loads(f.read_text()).get("state") == state:
+                return await handle_callback(_pending_provider(f, ""), code, state)
+        except Exception:
+            continue
+    for f in DATA_DIR.glob("codex_*.json"):
+        try:
+            if json.loads(f.read_text()).get("state") == state:
+                user_id = int(f.stem.split("_")[1])
+                await exchange_codex_manual(user_id, code)
+                return user_id, "codex"
+        except Exception:
+            continue
+    raise RuntimeError("State not found or expired, start login again")
+
+async def _exchange_copilot_token(github_token):
+    """GitHub OAuth token -> short-lived Copilot token (the one api.githubcopilot.com accepts)."""
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.get("https://api.github.com/copilot_internal/v2/token", headers={
+            "Authorization": f"token {github_token}", "Accept": "application/json",
+            "Editor-Version": "vscode/1.0.0", "Copilot-Integration-Id": "vscode-chat",
+            "X-GitHub-Api-Version": "2025-04-01",
+        })
+        try:
+            d = r.json()
+        except Exception:
+            return None
+    return d if isinstance(d, dict) and d.get("token") else None
+
+
 async def refresh_token(user_id, provider):
     all_tokens = _load_all()
     tok = all_tokens.get(f"{user_id}:{provider}")
-    if not tok or not tok.get("refresh_token"):
+    if not tok:
+        return None
+    if provider == "github" and tok.get("github_token"):
+        # Copilot tokens last ~30 min; mint a fresh one from the long-lived GitHub token.
+        fresh = await _exchange_copilot_token(tok["github_token"])
+        if not fresh:
+            return None
+        tok["access_token"] = fresh["token"]
+        tok["expires_at"] = float(fresh.get("expires_at") or time.time() + 1800)
+        tok["updated"] = time.time()
+        all_tokens[f"{user_id}:{provider}"] = tok
+        _save_all(all_tokens)
+        return tok
+    if not tok.get("refresh_token"):
         return None
     cfg = PROVIDERS[provider]
     data = {
@@ -340,6 +477,11 @@ async def list_models_for_provider(user_id, provider):
         return []
     cfg = PROVIDERS[provider]
     headers = {"Authorization": f"Bearer {tok['access_token']}", "Accept": "application/json"}
+    if provider == "codex":
+        # The Codex backend wants the account header (and answers models only with a client version).
+        if tok.get("account_id"):
+            headers["ChatGPT-Account-Id"] = tok["account_id"]
+        headers["originator"] = "codex_cli_rs"
     async with httpx.AsyncClient(timeout=30) as c:
         try:
             r = await c.get(cfg["models_url"], headers=headers)
@@ -413,12 +555,86 @@ async def exchange_codex_manual(user_id, code):
         "expires_at": time.time() + int(d.get("expires_in", 3600)),
         "scope": d.get("scope", ""),
         "id_token": d.get("id_token"),
+        "account_id": _account_id_from_tokens(d.get("access_token"), d.get("id_token")),
         "user_id": user_id,
         "updated": time.time(),
     }
     all_tokens = _load_all()
     all_tokens[f"{user_id}:codex"] = token_data
     all_tokens[f"{user_id}:default"] = "codex"
+    _save_all(all_tokens)
+    f.unlink(missing_ok=True)
+    return token_data
+
+
+# ---------------------------------------------------------------- GitHub Copilot device flow (built-in client id)
+async def start_github_device(user_id):
+    """Start Copilot login: returns (verification_uri, user_code). No client id/secret in .env needed."""
+    cfg = PROVIDERS["github"]
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(cfg["device_url"], data={"client_id": cfg["client_id"], "scope": cfg["scope"]},
+                         headers={"Accept": "application/json"})
+        try:
+            d = r.json()
+        except Exception:
+            d = {k: v[0] for k, v in parse_qs(r.text).items()}
+    if not isinstance(d, dict) or not d.get("device_code"):
+        raise RuntimeError(f"GitHub device login could not start: {d}")
+    (DATA_DIR / f"github_{user_id}.json").write_text(json.dumps({
+        "device_code": d["device_code"], "user_code": d.get("user_code", ""),
+        "interval": float(d.get("interval") or 5), "created": time.time(),
+        "expires_at": time.time() + float(d.get("expires_in") or 900),
+    }))
+    return d.get("verification_uri") or "https://github.com/login/device", d.get("user_code", "")
+
+
+async def poll_github_device(user_id):
+    """One poll attempt. Returns token_data when approved, {'pending': True} while waiting,
+    and raises with a human message when expired/denied."""
+    f = DATA_DIR / f"github_{user_id}.json"
+    if not f.exists():
+        raise RuntimeError("No GitHub Copilot login started — tap GitHub in /login first")
+    saved = json.loads(f.read_text())
+    if saved.get("expires_at") and saved["expires_at"] < time.time():
+        f.unlink(missing_ok=True)
+        raise RuntimeError("GitHub code expired — tap GitHub in /login again for a new one")
+    cfg = PROVIDERS["github"]
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(cfg["token_url"], data={
+            "client_id": cfg["client_id"], "device_code": saved["device_code"],
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+        }, headers={"Accept": "application/json"})
+        try:
+            d = r.json()
+        except Exception:
+            d = {k: v[0] for k, v in parse_qs(r.text).items()}
+    if not isinstance(d, dict) or not d.get("access_token"):
+        err = str((d or {}).get("error") or "")
+        if err in ("authorization_pending", "slow_down"):
+            return {"pending": True, "interval": float(saved.get("interval") or 5)}
+        if err in ("expired_token", "access_denied"):
+            f.unlink(missing_ok=True)
+            raise RuntimeError("GitHub login expired or was denied — tap GitHub in /login again")
+        raise RuntimeError(f"GitHub device login failed: {d}")
+    github_token = d["access_token"]
+    copilot = await _exchange_copilot_token(github_token)
+    if not copilot:
+        raise RuntimeError("GitHub approved, but the Copilot token exchange failed (is Copilot enabled on this account?)")
+    token_data = {
+        "provider": "github",
+        "access_token": copilot["token"],            # what api.githubcopilot.com actually accepts
+        "github_token": github_token,                # long-lived; re-exchanged on expiry (refresh_token)
+        "refresh_token": None,
+        "token_type": "Bearer",
+        "expires_at": float(copilot.get("expires_at") or time.time() + 1800),
+        "scope": d.get("scope", ""),
+        "id_token": None,
+        "user_id": user_id,
+        "updated": time.time(),
+    }
+    all_tokens = _load_all()
+    all_tokens[f"{user_id}:github"] = token_data
+    all_tokens[f"{user_id}:default"] = "github"
     _save_all(all_tokens)
     f.unlink(missing_ok=True)
     return token_data

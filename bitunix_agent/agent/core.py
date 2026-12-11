@@ -23,7 +23,9 @@ from ..extensions.mcp_client import MCPManager
 from ..extensions.skills import Skills
 from ..extensions.store import SettingsStore
 from ..storage.filesync import FileSync
+from . import oauth as oauth_mod
 from .llm import LLM
+from .oauth import ConnectionStore, normalize_provider, public_connection
 from .tools import Tool, ToolContext, ToolExecutor, build_tools
 
 log = logging.getLogger("bitunix.agent")
@@ -59,7 +61,9 @@ ANALYSIS
 - get_funding_rate returns percent units (0.0083 means 0.0083%); funding history returns plain fractions.
 
 YOU ARE A FULL AGENT, NOT ONLY A TRADER
-- You extend yourself from chat: set_setting (API keys, LLM, risk, tokens: no .env needed), add_skill / install_skill_from_url,
+- You extend yourself from chat: set_setting (API keys, LLM, risk, tokens: no .env needed), OAuth brains with NO key/client-id in .env
+  (tell the user to send exactly 'oauth login codex', 'oauth login copilot', or 'oauth gateway add http://127.0.0.1:20128/v1' — those are local commands, then 'oauth list' shows connections),
+  add_skill / install_skill_from_url,
   add_mcp_server (remote url or local command), create_tool (new Python tools), restart_agent.
 - You write and fix code: list_files, read_file, edit_file, write_file, search_code, run_shell, run_python, check_code,
   code_review, git_clone, git_commit_push. 'self' is your own code. Workflow for any code change: read the code -> edit ->
@@ -124,8 +128,17 @@ class Agent:
         self.custom_tools.load_all()
         self.executor = ToolExecutor(self.tools, self.services)
         self.services.executor = self.executor
-        self.llm = LLM(settings.llm_provider, settings.llm_api_key, settings.llm_model, settings.llm_base_url, settings.llm_temperature) \
-            if settings.llm_api_key else None
+        # OAuth gateway connections (codex/copilot/gateway): tokens in the DB, login from chat/web — no .env key needed.
+        try:
+            self.oauth: ConnectionStore | None = ConnectionStore(settings.db_path)
+        except Exception as e:  # noqa: BLE001 - never let the gateway store take the whole agent down
+            log.warning("OAuth connection store unavailable: %s", e)
+            self.oauth = None
+        try:
+            self.llm = self._build_llm()
+        except Exception as e:  # noqa: BLE001 - a bad LLM_PROVIDER must not crash Telegram/CLI startup
+            log.warning("LLM settings invalid (%s); starting without a brain until they are fixed in chat", e)
+            self.llm = None
         self.notifiers: list = []
         self.monitor = Monitor(self.engine, self.db, self._notify, self.chat)
         self._locks: dict[str, asyncio.Lock] = {}
@@ -177,14 +190,83 @@ class Agent:
             self.rest.dry_run = s.dry_run
         self.rest.api_key, self.rest.secret_key = s.bitunix_api_key, s.bitunix_secret_key
         self.ws.api_key, self.ws.secret_key = s.bitunix_api_key, s.bitunix_secret_key
-        if changed is None or (changed or "").startswith("LLM_"):
+        if changed is None or (changed or "").startswith(("LLM_", "OAUTH_")) \
+                or changed in ("CODEX_CLIENT_ID", "GITHUB_COPILOT_CLIENT_ID", "COPILOT_CLIENT_ID"):
             try:
-                self.llm = LLM(s.llm_provider, s.llm_api_key, s.llm_model, s.llm_base_url, s.llm_temperature) if s.llm_api_key else None
+                self.llm = self._build_llm()
             except Exception as e:
                 log.warning("LLM settings invalid: %s", e)
                 self.llm = None
                 return str(e)
         return None
+
+    # ------------------------------------------------------------------ OAuth connections -> LLM
+    def _active_oauth_connection(self) -> dict | None:
+        if getattr(self, "oauth", None) is None:
+            return None
+        ref = self.settings.oauth_connection_id or os.getenv("OAUTH_CONNECTION_ID", "")
+        if ref:
+            conn = self.oauth.get(ref)
+            if conn:
+                return conn
+        prov = normalize_provider(self.settings.llm_provider)
+        return self.oauth.latest(prov) if prov in ("codex", "copilot", "gateway") else None
+
+    def _build_llm(self):
+        """LLM from (in order): the active OAuth/gateway connection, else env/chat settings.
+        A connection or a base URL is enough — LLM_API_KEY is optional (local gateways, subscriptions)."""
+        s = self.settings
+        conn = self._active_oauth_connection()
+        if conn:
+            prov = normalize_provider(conn.get("provider") or s.llm_provider)
+            store, cid = self.oauth, conn["id"]
+
+            async def fresh(store=store, cid=cid):
+                c = store.get(cid)
+                return await store.fresh_token(c) if c else ""
+
+            if prov == "gateway":
+                return LLM("gateway", conn.get("access_token") or "", conn.get("model") or s.llm_model,
+                           conn.get("base_url") or s.llm_base_url, s.llm_temperature, token_provider=fresh)
+            return LLM(prov, conn.get("access_token") or "", conn.get("model") or s.llm_model,
+                       conn.get("base_url") or None, s.llm_temperature,
+                       account_id=conn.get("account_id") or "", token_provider=fresh)
+        if s.llm_api_key or s.llm_base_url or normalize_provider(s.llm_provider) in ("codex", "copilot", "gateway"):
+            return LLM(s.llm_provider, s.llm_api_key, s.llm_model, s.llm_base_url, s.llm_temperature)
+        return None
+
+    def activate_connection(self, conn: dict) -> str:
+        """Make a stored connection the brain: point LLM_* settings at it and rebuild the LLM live."""
+        prov = normalize_provider(conn.get("provider") or "")
+        self.store.set("OAUTH_CONNECTION_ID", conn["id"])
+        self.store.set("LLM_PROVIDER", prov)
+        self.store.set("LLM_API_KEY", "")          # the connection's own token is used (and refreshed) instead
+        if prov == "gateway":
+            self.store.set("LLM_BASE_URL", conn.get("base_url") or "")
+            self.store.set("LLM_MODEL", conn.get("model") or "auto")
+        else:
+            self.store.set("LLM_BASE_URL", "")
+            if conn.get("model"):
+                self.store.set("LLM_MODEL", conn["model"])
+        err = self.reload_settings("LLM_PROVIDER")
+        name = conn.get("email") or conn.get("name") or prov
+        model = getattr(self.llm, "model", "") if self.llm else (conn.get("model") or "")
+        note = f"Brain connected: {prov} ({name})" + (f" / {model}" if model else "") + "."
+        return note + (f" Warning: {err}" if err else " Send any message to test it.")
+
+    def disconnect_connection(self, ref: str | None = None) -> str:
+        if self.oauth is None:
+            return "OAuth connections are unavailable (database error at startup)."
+        conn = self.oauth.get(ref) if ref else self._active_oauth_connection()
+        if not conn:
+            return "No such connection. Send 'oauth list'."
+        was_active = (ref is None or conn["id"] == (self.settings.oauth_connection_id or os.getenv("OAUTH_CONNECTION_ID", "")))
+        label = conn.get("email") or conn.get("name") or conn.get("provider")
+        self.oauth.delete(conn["id"])
+        if was_active:
+            self.store.set("OAUTH_CONNECTION_ID", "")
+            self.reload_settings("LLM_PROVIDER")   # falls back to env/chat LLM settings, if any
+        return f"Disconnected {label}." + (" Brain falls back to your LLM_* settings (if set)." if was_active else "")
 
     async def stop(self):
         try:
@@ -238,7 +320,11 @@ class Agent:
         if local is not None:
             return local
         if not self.llm:
-            return ("I need a brain first. Send these here (one per message):\n"
+            return ("I need a brain first. Easiest (no key, no client id in .env — built-in OAuth):\n"
+                    "oauth login codex        ChatGPT/Codex subscription\n"
+                    "oauth login copilot      GitHub Copilot subscription\n"
+                    "oauth gateway add http://127.0.0.1:20128/v1    your 9Router/local gateway (key optional)\n"
+                    "…or with an API key, send (one per message):\n"
                     "set LLM_PROVIDER=deepseek   (or openai, anthropic, openrouter, dashscope, custom)\n"
                     "set LLM_API_KEY=your-key\n"
                     "set LLM_MODEL=deepseek-chat   (optional)\n"
@@ -268,7 +354,7 @@ class Agent:
                                 "'show my balance' or 'analyze BTCUSDT'. If it keeps happening, switch LLM_PROVIDER/LLM_MODEL in .env.")
                 else:
                     log.exception("llm error")
-                    return _llm_error_text(e)
+                    return _llm_error_text(e, getattr(self.llm, "provider", ""))
             if not out["tool_calls"]:
                 textual = _textual_tool_calls(out["content"])
                 if textual:  # some models print tool calls as text instead of calling them: run them anyway
@@ -296,9 +382,98 @@ class Agent:
             reply = out.get("content") or "I ran many steps on this. Here is where things stand; tell me how to continue."
         return clean_reply(reply) or "Done."
 
+    async def _oauth_command(self, text: str) -> str | None:
+        """`oauth ...` / `add connection ...` chat commands. Works without the LLM (it IS how the LLM gets connected).
+        No client id/key in .env: codex/copilot use the built-in public OAuth clients (see agent/oauth.py)."""
+        t = text.strip()
+        m = re.match(r"(?i)^/?oauth(?:\s+(.*))?$", t, re.S) or re.match(r"(?i)^add\s+connection\s+(.*)$", t, re.S)
+        if not m:
+            return None
+        if getattr(self, "oauth", None) is None:
+            return "OAuth connections are unavailable (the connection store failed at startup; check the logs)."
+        rest = (m.group(1) or "").strip()
+        if m.re.pattern.startswith("(?i)^add"):   # re.match was the add-connection alias
+            rest = ("login " + rest).strip()
+        args = rest.split()
+        cmd = args[0].lower() if args else ""
+        help_text = ("OAuth connections (no client id or key in .env needed):\n"
+                     "oauth login codex — ChatGPT/Codex subscription login (link, then paste the redirect URL back)\n"
+                     "oauth codex <paste> — finish Codex login with the pasted localhost:1455 URL or code\n"
+                     "oauth login copilot — GitHub Copilot device login, then: oauth copilot done\n"
+                     "oauth gateway add <base_url> [key] [model] — e.g. oauth gateway add http://127.0.0.1:20128/v1\n"
+                     "oauth list | oauth activate <provider-or-id> | oauth disconnect [provider-or-id]\n"
+                     "Web version (buttons, same connections): open /gateway on this agent's HTTP API and log in with Telegram.")
+        try:
+            if cmd in ("", "list", "connections", "status"):
+                conns = self.oauth.list()
+                active = (self.settings.oauth_connection_id or os.getenv("OAUTH_CONNECTION_ID", ""))
+                lines = []
+                for c in conns:
+                    p = public_connection(c)
+                    mark = "  ← ACTIVE" if active and c["id"] == active else ""
+                    lines.append(f"- {p['provider']}: {p['label']} (token {p['token_hint']}"
+                                 + (f", model {p['model']}" if p["model"] else "")
+                                 + (f", base {p['base_url']}" if p["base_url"] and p["provider"] == "gateway" else "") + f"){mark}")
+                return ("Connections:\n" + "\n".join(lines) + "\n\n") if lines else "No connections yet.\n\n" + help_text
+            if cmd == "help":
+                return help_text
+            if cmd == "login":
+                target = normalize_provider(args[1]) if len(args) > 1 else ""
+                if target == "codex":
+                    res = await oauth_mod.start_codex_login(self.oauth)
+                    return ("Codex login — open this link and sign in (client id is built in, nothing to put in .env):\n"
+                            f"{res['auth_url']}\n\n"
+                            "After login the browser lands on a localhost:1455 page that may not load — that's fine: "
+                            "copy the FULL URL from the address bar and send it back here:\n"
+                            "oauth codex <pasted-url>   (valid 15 minutes)")
+                if target == "copilot":
+                    res = await oauth_mod.start_copilot_login(self.oauth)
+                    return ("GitHub Copilot login — open this link and enter the code (no client id needed):\n"
+                            f"{res['verification_uri']}\nCode: {res['user_code']}\n\n"
+                            "Then send: oauth copilot done")
+                if target == "gateway":
+                    if len(args) < 3:
+                        return "Usage: oauth gateway add <base_url> [key] [model] — e.g. oauth gateway add http://127.0.0.1:20128/v1"
+                    conn = oauth_mod.add_gateway_connection(self.oauth, args[2], args[3] if len(args) > 3 else "",
+                                                            args[4] if len(args) > 4 else "")
+                    return self.activate_connection(conn) + " (gateway connection)"
+                return "Which provider? 'oauth login codex', 'oauth login copilot', or 'oauth gateway add <url>'."
+            if cmd == "codex" and len(args) > 1 and args[1].lower() not in ("done", "poll", "check"):
+                paste = " ".join(args[1:])
+                conn = await oauth_mod.complete_codex_login(
+                    self.oauth, redirect_url=paste if paste.startswith("http") else None,
+                    code=None if paste.startswith("http") else paste)
+                return self.activate_connection(conn)
+            if cmd == "copilot":
+                res = await oauth_mod.poll_copilot_login(self.oauth)
+                if res.get("pending"):
+                    return ("Copilot login is still waiting for approval on GitHub. "
+                            "Approve it, then send 'oauth copilot done' again.")
+                return self.activate_connection(res)
+            if cmd == "gateway":
+                if len(args) < 3 or args[1].lower() != "add":
+                    return "Usage: oauth gateway add <base_url> [key] [model] — e.g. oauth gateway add http://127.0.0.1:20128/v1"
+                conn = oauth_mod.add_gateway_connection(self.oauth, args[2], args[3] if len(args) > 3 else "",
+                                                        args[4] if len(args) > 4 else "")
+                return self.activate_connection(conn) + " (gateway connection)"
+            if cmd == "activate" and len(args) > 1:
+                conn = self.oauth.get(args[1])
+                if not conn:
+                    return f"No connection for '{args[1]}'. Send 'oauth list'."
+                return self.activate_connection(conn)
+            if cmd in ("disconnect", "remove", "delete", "logout"):
+                return self.disconnect_connection(args[1] if len(args) > 1 else None)
+            return help_text
+        except Exception as e:  # noqa: BLE001 - chat command: friendly one-liner, never a traceback to the user
+            log.warning("oauth command failed: %s", e)
+            return f"OAuth: {str(e)[:300]}"
+
     async def _local_command(self, text: str) -> str | None:
         """Commands that work without the LLM (so even the LLM key can be set from chat)."""
         t = text.strip()
+        oauth_reply = await self._oauth_command(t)
+        if oauth_reply is not None:
+            return oauth_reply
         m = re.match(r"^/?set\s+([A-Za-z][A-Za-z0-9_]*)\s*(?:=|:|\s)\s*(.*)$", t, re.S)
         if m and (m.group(1).upper() in KNOWN_SETTINGS or "_" in m.group(1)):
             name, value = m.group(1).upper(), m.group(2).strip().strip("\"'`")
@@ -327,8 +502,11 @@ class Agent:
         return None
 
 
-def _llm_error_text(e: Exception) -> str:
+def _llm_error_text(e: Exception, provider: str = "") -> str:
     msg = str(e)
+    if "oauth connection" in msg.lower() or "could not refresh" in msg.lower():
+        return (f"{msg[:300]}\nFix: send 'oauth login {provider or 'codex'}' here (or use the /gateway web page) "
+                "and paste the login result back. No .env keys/client ids are involved.")
     if "insufficient_quota" in msg or "quota" in msg.lower() and "429" in msg:
         return ("The language model's credit/quota is used up (HTTP 429). Your settings are fine. "
                 "Top it up, or switch with: set LLM_API_KEY=... (and LLM_BASE_URL / LLM_MODEL if the provider changes).")
@@ -336,8 +514,12 @@ def _llm_error_text(e: Exception) -> str:
         return ("The language model provider is rate-limiting (HTTP 429: too many requests per minute). Your key and settings are fine. "
                 "I waited and retried, but it was still busy. Fewer/slower scheduled tasks or a paid plan fixes it.")
     if "LLM HTTP 401" in msg or "LLM HTTP 403" in msg:
-        return f"The language model rejected the key ({msg[:200]}). Check LLM_API_KEY."
-    return f"The language model returned an error ({type(e).__name__}: {msg[:300]}). Check LLM_PROVIDER / LLM_MODEL / LLM_API_KEY."
+        if provider in ("codex", "copilot"):
+            return (f"The {provider} connection was rejected ({msg[:160]}): its login has probably expired. "
+                    f"Send 'oauth login {provider}' here and paste the result back — no .env change needed.")
+        return (f"The language model rejected the key ({msg[:200]}). Check LLM_API_KEY, "
+                "or switch to a subscription login: 'oauth login codex' / 'oauth login copilot' (no key needed).")
+    return f"The language model returned an error ({type(e).__name__}: {msg[:300]}). Check LLM_PROVIDER / LLM_MODEL / LLM_API_KEY, or 'oauth list' in chat."
 
 
 def _clip(s: str, n: int = 12000) -> str:

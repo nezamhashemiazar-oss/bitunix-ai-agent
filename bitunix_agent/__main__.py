@@ -35,6 +35,9 @@ async def check(agent: Agent):
 
 async def cli(agent: Agent):
     print(f"{settings.agent_name} ready (DRY_RUN={agent.rest.dry_run}). Type 'exit' to quit.")
+    if not agent.llm:
+        print("No brain yet: 'oauth login codex' / 'oauth login copilot' / 'oauth gateway add <base_url>' "
+              "(built-in OAuth, nothing to put in .env), or set LLM_API_KEY=...")
     loop = asyncio.get_running_loop()
     async def show(chat_id, text):
         print(f"\n[notify] {text}\n> ", end="")
@@ -72,8 +75,16 @@ async def serve(agent: Agent):
     if not runners:
         print("No Telegram/Slack token yet. Chat in the terminal with: python -m bitunix_agent --cli\n"
               "then send: set TELEGRAM_BOT_TOKEN=... (or SLACK_BOT_TOKEN / SLACK_APP_TOKEN) and restart.")
-    import uvicorn
+    try:
+        import uvicorn
+    except ImportError:
+        print("uvicorn is not installed: run  pip install -r requirements.txt  (the HTTP/OAuth gateway needs it)")
+        return
     from .interfaces.http_api import build_app
+    public = (getattr(settings, "public_url", "") or "").rstrip("/")
+    local_host = "localhost" if settings.api_host in ("0.0.0.0", "::") else settings.api_host
+    print(f"OAuth gateway (Telegram login + Add Connection for Codex/Copilot/gateway): "
+          f"{public + '/gateway' if public else f'http://{local_host}:{settings.api_port}/gateway'}")
     server = uvicorn.Server(uvicorn.Config(build_app(agent), host=settings.api_host, port=settings.api_port, log_level="info"))
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -104,7 +115,14 @@ async def main():
     from .extensions.store import apply_overrides
     if apply_overrides():
         settings = Settings()
-    agent = Agent(settings)
+    try:
+        agent = Agent(settings)
+    except Exception as e:  # noqa: BLE001 - say what to fix instead of a bare traceback at startup
+        print(f"Agent failed to start ({type(e).__name__}: {e}).\n"
+              "Usual causes: LLM_PROVIDER/LLM_BASE_URL mismatch, DATABASE_URL unreachable, or DB_PATH not writable.\n"
+              "Tip: no LLM key/client id is required any more — start with --cli and send 'oauth login codex' "
+              "(or 'oauth login copilot' / 'oauth gateway add <base_url>').")
+        raise
     try:
         if a.check:
             await check(agent)

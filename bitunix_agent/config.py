@@ -99,12 +99,20 @@ class Settings:
     dry_run: bool = field(default_factory=lambda: _b("DRY_RUN", True))
 
     # ---------------- LLM
-    llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "openai"))   # openai|anthropic|deepseek|openrouter|dashscope|custom
+    llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "openai"))   # openai|anthropic|deepseek|openrouter|dashscope|custom|codex|copilot|gateway
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", ""))
     llm_api_key: str = field(default_factory=lambda: os.getenv("LLM_API_KEY", ""))
     llm_base_url: str | None = field(default_factory=lambda: os.getenv("LLM_BASE_URL") or None)
     llm_temperature: float = field(default_factory=lambda: _f("LLM_TEMPERATURE", 0.2))
     llm_max_tool_rounds: int = field(default_factory=lambda: int(_f("LLM_MAX_TOOL_ROUNDS", 16)))
+    # OAuth gateway (agent/oauth.py): active connection id + OPTIONAL client-id overrides.
+    # No client id is needed normally — the public Codex/Copilot OAuth clients are built in.
+    oauth_connection_id: str = field(default_factory=lambda: os.getenv("OAUTH_CONNECTION_ID", ""))
+    codex_client_id: str = field(default_factory=lambda: os.getenv("CODEX_CLIENT_ID", ""))
+    copilot_client_id: str = field(default_factory=lambda: (os.getenv("GITHUB_COPILOT_CLIENT_ID") or os.getenv("COPILOT_CLIENT_ID", "")))
+    public_url: str = field(default_factory=lambda: (os.getenv("PUBLIC_URL") or "").strip()
+                            or (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else ""))
+    telegram_bot_username: str = field(default_factory=lambda: (os.getenv("TELEGRAM_BOT_USERNAME") or "").strip().lstrip("@"))
 
     # ---------------- Behaviour
     agent_name: str = field(default_factory=lambda: os.getenv("AGENT_NAME", "J-Rock"))

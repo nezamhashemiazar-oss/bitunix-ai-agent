@@ -8,3 +8,6 @@ socksio>=1.0
 python-dotenv>=1.0
 tzdata
 pg8000>=1.30
+aiohttp>=3.9            # top-level gateway bot (main.py web callback server)
+cryptography>=42        # oauth_gateway.py token encryption (Fernet)
+asyncpg>=0.29           # oauth_gateway.py optional Neon token storage (falls back to file when unavailable)

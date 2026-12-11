@@ -1,0 +1,216 @@
+"""Standalone gateway bot (main.py + oauth_gateway.py + telegram_oauth.py + oauth_callback.py).
+
+Regression tests for: wrong Codex client id, GitHub needing client id/secret in .env, Fernet key
+regenerated every restart (all logins lost), exchange_code missing (oauth_callback.py always failed),
+callback trying every provider with every code, >64-byte Telegram callback_data, Markdown crashes.
+"""
+import importlib
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture()
+def gwmod(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "oauth_data"))
+    for k in ("OAUTH_ENCRYPTION_KEY", "CODEX_CLIENT_ID", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "DATABASE_URL"):
+        monkeypatch.delenv(k, raising=False)
+    sys.modules.pop("oauth_gateway", None)
+    import oauth_gateway
+    importlib.reload(oauth_gateway)
+    return oauth_gateway
+
+
+class FakeResp:
+    def __init__(self, data, status=200):
+        self._data, self.status_code = data, status
+        self.headers = {"content-type": "application/json"}
+        self.text = json.dumps(data)
+
+    def json(self):
+        return self._data
+
+
+def _fake_client(monkeypatch, gw, post_map=None, get_map=None):
+    post_map = {k: list(v) for k, v in (post_map or {}).items()}
+    get_map = {k: list(v) for k, v in (get_map or {}).items()}
+
+    def take(mapping, url):
+        for key, queue in mapping.items():
+            if key in url and queue:
+                return queue.pop(0)
+        raise AssertionError(f"unexpected HTTP call: {url}")
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, data=None, headers=None):
+            return take(post_map, url)
+
+        async def get(self, url, headers=None):
+            return take(get_map, url)
+
+    monkeypatch.setattr(gw.httpx, "AsyncClient", FakeClient)
+
+
+def _jwt(payload):
+    import base64
+    enc = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode()  # noqa: E731
+    return f"{enc({'alg': 'none'})}.{enc(payload)}.sig"
+
+
+# --------------------------------------------------------------------------- built-in clients, key persistence
+
+def test_codex_client_id_is_the_real_muse_one(gwmod):
+    assert gwmod.PROVIDERS["codex"]["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrengo"  # not the "...hrann" typo
+    assert gwmod.PROVIDERS["github"]["client_id"]     # built in: no GITHUB_CLIENT_ID in .env needed
+    assert gwmod.PROVIDERS["github"].get("device_flow") is True
+    with pytest.raises(RuntimeError, match="device"):
+        gwmod.start_login(1, "github", "https://example.invalid/callback")
+
+
+def test_fernet_key_survives_restart(gwmod, tmp_path, monkeypatch):
+    saved = gwmod._enc({"access_token": "sekret"})
+    assert saved.startswith("gAAAA")
+    importlib.reload(gwmod)   # same DATA_DIR, no env key: must reuse oauth_data/.fernet_key, not mint a new one
+    assert gwmod._dec(saved) == {"access_token": "sekret"}
+    assert gwmod._dec(gwmod._enc({"x": 1})) == {"x": 1}
+
+
+# --------------------------------------------------------------------------- callback routing
+
+@pytest.mark.asyncio
+async def test_exchange_code_routes_to_the_provider_that_started_login(gwmod, monkeypatch):
+    (gwmod.DATA_DIR / "pending_777_github.json").write_text(json.dumps(
+        {"state": "st-1", "verifier": None, "redirect_uri": "https://x.invalid/cb", "created": time.time()}))
+    _fake_client(monkeypatch, gwmod, post_map={
+        "github.com/login/oauth/access_token": [FakeResp({"access_token": "gh-tok", "expires_in": 3600})]})
+    user_id, prov = await gwmod.exchange_code("st-1", "code-1")
+    assert (user_id, prov) == (777, "github")
+    assert gwmod.list_logged_in(777) == ["github"]
+    assert gwmod.get_default_provider(777) == "github"
+
+
+@pytest.mark.asyncio
+async def test_codex_manual_stores_account_id(gwmod, monkeypatch):
+    (gwmod.DATA_DIR / "codex_88.json").write_text(json.dumps(
+        {"verifier": "v" * 43, "state": "s" * 8, "created": time.time()}))
+    access = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-42"}})
+    _fake_client(monkeypatch, gwmod, post_map={
+        "auth.openai.com/oauth/token": [FakeResp({"access_token": access, "refresh_token": "rt", "expires_in": 3600})]})
+    tok = await gwmod.exchange_codex_manual(88, "the-code")
+    assert tok["account_id"] == "acc-42"
+    assert gwmod._load_all()["88:codex"]["account_id"] == "acc-42"
+
+
+# --------------------------------------------------------------------------- GitHub Copilot device flow
+
+@pytest.mark.asyncio
+async def test_github_copilot_device_flow_and_refresh(gwmod, monkeypatch):
+    future = time.time() + 1800
+    _fake_client(monkeypatch, gwmod,
+                 post_map={
+                     "device/code": [FakeResp({"device_code": "dev-1", "user_code": "WDXY-1",
+                                               "verification_uri": "https://github.com/login/device",
+                                               "interval": 5, "expires_in": 900})],
+                     "oauth/access_token": [FakeResp({"error": "authorization_pending"}),
+                                            FakeResp({"access_token": "gh-token"})],
+                 },
+                 get_map={
+                     "copilot_internal/v2/token": [FakeResp({"token": "cop-1", "expires_at": future}),
+                                                   FakeResp({"token": "cop-2", "expires_at": future + 900})],
+                 })
+    uri, code = await gwmod.start_github_device(55)
+    assert uri == "https://github.com/login/device" and code == "WDXY-1"
+    assert (await gwmod.poll_github_device(55)).get("pending") is True
+    tok = await gwmod.poll_github_device(55)
+    assert tok["access_token"] == "cop-1" and tok["github_token"] == "gh-token"
+    assert gwmod.list_logged_in(55) == ["github"]
+    # expiry -> refresh re-exchanges the GitHub token for a fresh Copilot token (no re-login needed)
+    all_toks = gwmod._load_all()
+    all_toks["55:github"]["expires_at"] = time.time() - 10
+    gwmod._save_all(all_toks)
+    refreshed = await gwmod.get_valid_token(55, "github")
+    assert refreshed["access_token"] == "cop-2"
+
+
+# --------------------------------------------------------------------------- Telegram handlers
+
+@pytest.fixture()
+def tgmod(gwmod, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    sys.modules.pop("telegram_oauth", None)
+    import telegram_oauth
+    telegram_oauth.oauth = gwmod      # point the UI at the tmp-DATA_DIR gateway module
+    return telegram_oauth
+
+
+@pytest.mark.asyncio
+async def test_codex_handler_accepts_full_redirect_url(tgmod, gwmod, monkeypatch):
+    seen = {}
+
+    async def fake_exchange(user_id, code):
+        seen.update(user_id=user_id, code=code)
+
+    monkeypatch.setattr(gwmod, "exchange_codex_manual", fake_exchange)
+    replies = []
+
+    async def reply(text):
+        replies.append(text)
+
+    update = NS(effective_user=NS(id=88), message=NS(reply_text=reply))
+    ctx = NS(args=["http://localhost:1455/auth/callback?code=AbC123&state=xyz"])
+    await tgmod.codex_code_handler(update, ctx)
+    assert seen == {"user_id": 88, "code": "AbC123"}
+    assert "Logged in to Codex" in replies[0]
+
+
+@pytest.mark.asyncio
+async def test_pick_model_uses_index_not_long_name(tgmod, gwmod):
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        pass
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=88), data="oauth_pick_model:1")
+    update = NS(callback_query=q)
+    ctx = NS(user_data={"oauth_models": ["short", "gpt-x-with-a-very-long-name-0123456789-abcdefghij"]})
+    await tgmod.on_oauth_button(update, ctx)
+    assert gwmod._load_all()["88:default_model"] == "gpt-x-with-a-very-long-name-0123456789-abcdefghij"
+
+
+@pytest.mark.asyncio
+async def test_models_buttons_fit_telegram_callback_limit(tgmod, gwmod, monkeypatch):
+    async def fake_list(user_id, provider):
+        return ["m" * 80, "ok-model"]
+
+    monkeypatch.setattr(gwmod, "list_models_for_provider", fake_list)
+    gwmod._save_all({"99:github": {"access_token": "t"}, "99:default": "github"})
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=99), data="oauth_models")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
+    pick = [b for b in buttons if b.callback_data.startswith("oauth_pick_model")]
+    assert pick and all(len(b.callback_data.encode()) <= 64 for b in pick)
