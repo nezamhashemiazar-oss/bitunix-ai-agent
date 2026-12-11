@@ -4,7 +4,7 @@ websockets>=13
 starlette>=0.37
 uvicorn>=0.29
 python-telegram-bot>=21
-socksio>=1.0          # SOCKS5 proxy support for Telegram/Bitunix (pure Python)
+socksio>=1.0
 python-dotenv>=1.0
 tzdata
-pg8000>=1.30           # Postgres/Neon when DATABASE_URL is set (pure Python)
+pg8000>=1.30

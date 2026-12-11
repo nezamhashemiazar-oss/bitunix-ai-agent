@@ -1,0 +1,22 @@
+"""Callback server - Pure-Python, uses starlette (you already have it)."""
+from starlette.applications import Starlette
+from starlette.responses import HTMLResponse, JSONResponse
+from starlette.routing import Route
+import oauth_gateway as oauth
+
+async def callback(request):
+    code = request.query_params.get("code")
+    state = request.query_params.get("state")
+    try:
+        tok = await oauth.exchange_code(state, code)
+        return HTMLResponse(f"""<html><body style="font-family:sans-serif;text-align:center;padding:50px"><h1>✅ Logged in to {tok['provider']}</h1><p>Close this tab, go back to Telegram.</p><p>Send /login and tap <b>My Models</b>.</p></body></html>""")
+    except Exception as e:
+        return HTMLResponse(f"<h1>❌ Login failed</h1><p>{e}</p>", status_code=400)
+
+async def root(request):
+    return JSONResponse({"ok": True, "providers": list(oauth.PROVIDERS.keys())})
+
+app = Starlette(routes=[
+    Route("/oauth/callback", callback),
+    Route("/", root),
+])

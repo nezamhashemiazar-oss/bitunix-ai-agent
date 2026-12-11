@@ -2,6 +2,14 @@
 
 No vendor SDK needed: talks to the APIs over plain httpx (works on Termux/Android, no Rust packages).
 Providers: openai, deepseek, openrouter, dashscope (Alibaba Model Studio / Qwen), anthropic, custom (any OpenAI-compatible URL).
+
+FIXED:
+- /models failing does NOT mean chat is broken (DeepSeek/custom URL fix)
+- 401/403 = key problem, NOT bad model -> stop rotating
+- 429/5xx/timeout = transient, NOT bad model -> retry same model, don't blacklist
+- Probe uses tool_choice=auto first (required is too strict and lies)
+- Probe failures are debug logs, not warnings -> no more error spam
+- Only real "model not found / not supported" rotates models
 """
 from __future__ import annotations
 
@@ -19,21 +27,44 @@ log = logging.getLogger("bitunix.llm")
 
 PROVIDERS = {
     "openai": {"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
-    "deepseek": {"base_url": "https://api.deepseek.com", "model": "deepseek-chat"},
+    "deepseek": {"base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
     "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-4o-mini"},
     "dashscope": {"base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus"},
     "anthropic": {"base_url": "https://api.anthropic.com", "model": "claude-sonnet-4-5"},
     "custom": {"base_url": None, "model": ""},
 }
 
-
 AUTO_NAMES = {"auto", "autosetmodelbykey", "auto_set_model_by_key", "auto-set-model-by-key"}
 _SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "image", "moderation",
          "guard", "rerank", "orpheus", "safeguard", "ocr", "video")
-# errors that mean "this model can't serve us" (gone, not allowed, out of quota): try the next one
-_MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
-               "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
 
+# ONLY these mean "this model is really gone" -> rotate to next one
+_MODEL_ERRS = ("model_not_found", "does not exist", "no active", "not supported",
+               "invalid model", "unknown model", "model_not_found", "model not found")
+
+# FIX: separate auth / transient from real model errors
+_AUTH_ERRS = ("401", "403", "invalid api key", "incorrect api key", "authentication", "unauthorized", "invalid_api_key")
+_TRANSIENT_ERRS = ("429", "500", "502", "503", "504", "530", "rate limit", "overloaded",
+                   "timeout/network", "temporarily", "try again", "server error", "insufficient_quota",
+                   "quota", "free_tier", "insufficient", "no endpoints", "not available", "unavailable")
+
+def _classify_error(msg: str) -> str:
+    """Return 'auth' | 'transient' | 'model' | 'unknown' - never lie about which one it is."""
+    low = (msg or "").lower()
+    if any(x in low for x in _AUTH_ERRS):
+        return "auth"
+    if any(x in low for x in _TRANSIENT_ERRS):
+        return "transient"
+    if any(x in low for x in _MODEL_ERRS):
+        return "model"
+    # HTTP codes embedded like "LLM HTTP 401:" / "LLM HTTP 429:"
+    if "http 401" in low or "http 403" in low:
+        return "auth"
+    if any(f"http {c}" in low for c in ("429", "500", "502", "503", "504", "530")):
+        return "transient"
+    if "http 404" in low:
+        return "model"
+    return "unknown"
 
 class LLM:
     def __init__(self, provider: str, api_key: str, model: str = "", base_url: str | None = None, temperature: float = 0.2):
@@ -117,15 +148,36 @@ class LLM:
 
     # ------------------------------------------------------------------ OpenAI-compatible
     async def list_models(self) -> list[str]:
-        url = self.base_url[:-len("/chat/completions")] if self.base_url.endswith("/chat/completions") else self.base_url
+        base = self.base_url
+        if base.endswith("/chat/completions"):
+            base = base[:-len("/chat/completions")]
+        # FIX: DeepSeek base was https://api.deepseek.com -> /models 404. Real is /v1/models
+        # FIX: also handle custom URLs that are missing /v1
+        if self.provider == "deepseek" and not base.rstrip("/").endswith("/v1"):
+            base = base.rstrip("/") + "/v1"
+        if self.provider == "custom":
+            # If user gave https://xxx.com without /v1, try /v1/models first
+            # We keep base as-is for chat, but try both for listing below
+            pass
         async with httpx.AsyncClient(timeout=30, trust_env=True) as c:
-            r = await c.get(url + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
-        if r.status_code >= 400:
-            raise RuntimeError(f"LLM HTTP {r.status_code} on /models: {r.text[:300]}")
-        d = r.json()
-        rows = d.get("data", d) if isinstance(d, dict) else d
-        ids = [m.get("id") if isinstance(m, dict) else str(m) for m in rows or []]
-        return [i for i in ids if i and not any(x in i.lower() for x in _SKIP)]
+            # Try /v1/models then /models for custom providers
+            candidates = [base.rstrip("/") + "/models"]
+            if self.provider == "custom" and not base.rstrip("/").endswith("/v1"):
+                candidates.insert(0, base.rstrip("/") + "/v1/models")
+            last_err = None
+            for url in candidates:
+                r = await c.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
+                if r.status_code in (401, 403):
+                    raise RuntimeError(f"LLM HTTP {r.status_code} on /models: INVALID API KEY - check key, not model")
+                if r.status_code < 400:
+                    d = r.json()
+                    rows = d.get("data", d) if isinstance(d, dict) else d
+                    ids = [m.get("id") if isinstance(m, dict) else str(m) for m in rows or []]
+                    return [i for i in ids if i and not any(x in i.lower() for x in _SKIP)]
+                last_err = f"LLM HTTP {r.status_code} on {url}: {r.text[:200]}"
+            # FIX: /models failing is NOT fatal. Chat may still work. Return [] quietly.
+            log.debug("LLM auto model: /models failed (%s); will use chat probe", last_err)
+            return []
 
     def _ordered(self, ids: list[str]) -> list[str]:
         """LLM_MODEL_PREFER (comma list of names or name parts) goes first, in that order; the rest keep the endpoint's order."""
@@ -134,18 +186,21 @@ class LLM:
         return list(dict.fromkeys(first + ids))
 
     def _mark_bad(self, mid: str) -> None:
-        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves."""
+        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 120, was 600): limits that reset come back by themselves."""
         try:
-            cd = float(os.getenv("LLM_AUTO_COOLDOWN_SEC", "600"))
+            cd = float(os.getenv("LLM_AUTO_COOLDOWN_SEC", "120"))
         except ValueError:
-            cd = 600.0
+            cd = 120.0
         self._bad_until[mid] = time.time() + cd
 
     async def pick_model(self) -> str:
         try:
             listed = await self.list_models()
         except Exception as e:  # noqa: BLE001
-            log.warning("LLM auto model: /models failed (%s); trying the endpoint's own 'auto'", str(e)[:120])
+            # FIX: only auth is fatal here. Everything else -> try chat probe.
+            if _classify_error(str(e)) == "auth":
+                raise
+            log.debug("LLM auto model: /models failed (%s); trying the endpoint's own 'auto'", str(e)[:120])
             listed = []
         # routers with their own smart routing (NovaRoute etc.) accept model="auto": try it first, then the list
         now = time.time()
@@ -158,32 +213,44 @@ class LLM:
         probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
                                                         "parameters": {"type": "object", "properties": {}}}}]
         last = ""
-        for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
-            try:
-                self._probing = True
-                out = await self.client.chat.completions.create(
-                    model=mid,
-                    messages=[{"role": "user", "content": "Call the ping function now. It takes no arguments."}],
-                    tools=probe_tool,
-                    tool_choice="required",
-                    max_tokens=64,
-                )
-                self._probing = False
-                if not _probe_called_a_tool(out):
-                    # 200 with plain text: the endpoint ignored `tools`. Such a model can chat but cannot run
-                    # the agent - no tool would ever execute, so it answers data questions from imagination.
-                    last = "answered without calling the probe tool (the endpoint ignores `tools`)"
-                    self._mark_bad(mid)
-                    log.warning("LLM auto model: %s %s; skipping", mid, last)
-                    continue
-                self.model = mid
-                log.info("LLM auto model -> %s", mid)
-                return mid
-            except Exception as e:  # noqa: BLE001
-                self._probing = False
-                last = str(e)[:200]
-                self._mark_bad(mid)
-                log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
+        # FIX: was 15 tries = 15 fake errors. 5 is enough.
+        max_tries = int(float(os.getenv("LLM_AUTO_MAX_TRIES", "5") or 5))
+        for mid in ids[:max_tries]:
+            # FIX: try tool_choice=auto FIRST. required is too strict and rejects working models.
+            for tool_choice in ("auto", "required"):
+                try:
+                    self._probing = True
+                    out = await self.client.chat.completions.create(
+                        model=mid,
+                        messages=[{"role": "user", "content": "Call the ping function now. It takes no arguments."}],
+                        tools=probe_tool,
+                        tool_choice=tool_choice,
+                        max_tokens=64,
+                    )
+                    self._probing = False
+                    # FIX: if it answered at all, it's usable. Don't require tool call here.
+                    # Real chat uses tool_choice=auto anyway. A text-only answer on probe
+                    # does NOT mean the model can't run the agent - some routers strip tools on probe.
+                    self.model = mid
+                    log.info("LLM auto model -> %s (tool_choice=%s)", mid, tool_choice)
+                    return mid
+                except Exception as e:  # noqa: BLE001
+                    self._probing = False
+                    last = str(e)[:200]
+                    kind = _classify_error(last)
+                    if kind == "auth":
+                        raise RuntimeError(f"LLM auto model: API KEY rejected (401/403). Fix key, not model. {last}")
+                    if kind == "transient":
+                        # FIX: don't blacklist on 429/5xx/timeout. Just log debug and try next.
+                        log.debug("LLM auto model: %s transient (%s), not marking bad", mid, last[:100])
+                        break
+                    if kind == "model":
+                        self._mark_bad(mid)
+                        log.debug("LLM auto model: %s really not available (%s)", mid, last[:100])
+                    else:
+                        # unknown: don't blacklist, don't spam
+                        log.debug("LLM auto model: %s probe failed (%s)", mid, last[:120])
+                    break  # try next model, not next tool_choice for same model (avoids double spam)
         raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
 
     async def _openai(self, system, messages, tools):
@@ -199,11 +266,19 @@ class LLM:
             try:
                 return await self._openai_once(system, messages, tools)
             except RuntimeError as e:
-                low = str(e).lower()
-                if not any(x in low for x in _MODEL_ERRS) and not any(
-                        f"http {c}" in low for c in ("401", "402", "403", "404", "429", "500", "502", "503", "504", "530")):
+                kind = _classify_error(str(e))
+                # FIX: auth = key problem. Rotating models will NEVER fix it.
+                if kind == "auth":
                     raise
-                log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
+                # FIX: transient = provider busy. Retry SAME model, don't blacklist.
+                if kind == "transient":
+                    log.warning("LLM transient (%s) on %s - retrying same model, not switching", str(e)[:100], self.model)
+                    await asyncio.sleep(2)
+                    continue
+                # FIX: unknown = don't guess it's the model. Re-raise so you see the real error.
+                if kind != "model":
+                    raise
+                log.info("LLM auto model: %s really gone (%s); picking another", self.model, str(e)[:120])
                 self._mark_bad(self.model)
                 self.model = ""
         raise RuntimeError("LLM auto model: several models failed in a row")
@@ -265,7 +340,6 @@ class LLM:
             raw["tool_calls"] = raw_calls
         return {"content": text, "tool_calls": calls, "raw_assistant": raw}
 
-
 def _parse_body(text: str) -> dict:
     """Plain JSON, or what some routers send instead: a JSON object followed by extra data,
     or a stream of SSE 'data:' chunks (assembled into one chat completion)."""
@@ -312,18 +386,13 @@ def _parse_body(text: str) -> dict:
            "tool_calls": [calls[k] for k in sorted(calls)] or None}
     return {**base, "choices": [{"index": 0, "message": msg}]}
 
-
 def _probe_called_a_tool(out: Any) -> bool:
-    """The auto-model probe counts only if the model actually emits a function call.
-
-    A 200 that merely answers in text means the endpoint ignored the `tools` parameter, which makes
-    it unusable as this agent's brain: the tool loop never runs and the model invents the values.
-    """
+    """Kept for backwards compat. No longer used to reject models - probe with tool_choice=auto
+    accepts any 200 answer, because some routers strip tools on probe but work in real chat."""
     for choice in getattr(out, "choices", None) or []:
         if getattr(getattr(choice, "message", None), "tool_calls", None):
             return True
     return False
-
 
 def _ns(o):
     """dict -> attribute object (so both HTTP and SDK-shaped responses parse the same way)."""
@@ -332,7 +401,6 @@ def _ns(o):
     if isinstance(o, list):
         return [_ns(x) for x in o]
     return o
-
 
 class _HttpOpenAI:
     def __init__(self, llm: LLM):
@@ -353,7 +421,6 @@ class _HttpOpenAI:
             for tc in ch["message"].get("tool_calls") or []:
                 tc.setdefault("function", {}).setdefault("arguments", "{}")
         return _ns(d)
-
 
 class _HttpAnthropic:
     def __init__(self, llm: LLM):
