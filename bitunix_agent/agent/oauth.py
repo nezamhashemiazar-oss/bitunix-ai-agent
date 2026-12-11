@@ -54,6 +54,18 @@ CODEX_DEVICE_VERIFY_URL = "https://auth.openai.com/codex/device"
 CODEX_DEVICE_REDIRECT_URI = "https://auth.openai.com/deviceauth/callback"
 CODEX_DEFAULT_MODEL = "gpt-5-codex"
 
+# NEW "Sign in with ChatGPT" dynamic-registration flow (what current OpenCode uses; verified in its
+# chatgpt provider source): first sign-in presents client_id=dynamic_agent_client, OpenAI registers a
+# user-owned client and returns its issued client_id in the callback. No static client/redirect
+# registration is involved — which is why this works where the legacy authorize URL gets
+# invalid_authorize_client (stale client, VPN/datacenter IP gating on /oauth/authorize, ...).
+CODEX_DYNAMIC_AUTH_URL = "https://auth.openai.com/api/accounts/authorize"
+CODEX_DYNAMIC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
+CODEX_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
+CODEX_DYNAMIC_REDIRECT_URI = "http://127.0.0.1:1455/auth/callback"
+CODEX_DYNAMIC_RESOURCE = "https://api.openai.com/v1"
+CODEX_DYNAMIC_SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+
 COPILOT_DEVICE_URL = "https://github.com/login/device/code"
 COPILOT_TOKEN_URL = "https://github.com/login/oauth/access_token"
 COPILOT_EXCHANGE_URL = "https://api.github.com/copilot_internal/v2/token"
@@ -282,6 +294,13 @@ class ConnectionStore:
             return access
         if access and (not expires or expires > time.time() + 60):
             return access
+        if provider == "codex":
+            try:
+                extra = json.loads(conn.get("extra") or "{}")
+            except (TypeError, ValueError):
+                extra = {}
+            if isinstance(extra, dict) and extra.get("flow") == "dynamic" and conn.get("refresh_token"):
+                return (await refresh_codex_dynamic(self, conn)).get("access_token") or ""
         if provider == "codex" and conn.get("refresh_token"):
             return (await refresh_codex(self, conn)).get("access_token") or ""
         if provider == "copilot":
@@ -346,8 +365,9 @@ async def start_codex_login(store: ConnectionStore) -> dict:
                            "(or just the code) back: 'oauth codex <paste>' in chat, or the gateway page."}
 
 
-async def _codex_token_exchange(store: ConnectionStore, data: dict, existing: dict | None = None) -> dict:
-    resp = await _post_form(CODEX_TOKEN_URL, data)
+async def _codex_token_exchange(store: ConnectionStore, data: dict, existing: dict | None = None,
+                                token_url: str = CODEX_TOKEN_URL) -> dict:
+    resp = await _post_form(token_url, data)
     if not isinstance(resp, dict) or resp.get("error") or not resp.get("access_token"):
         err = (resp or {}).get("error_description") or (resp or {}).get("error") or resp
         raise RuntimeError(f"Codex OAuth failed: {str(err)[:300]}")
@@ -357,13 +377,25 @@ async def _codex_token_exchange(store: ConnectionStore, data: dict, existing: di
     auth = claims.get("https://api.openai.com/auth") if isinstance(claims, dict) else None
     plan = str(auth.get("chatgpt_plan_type") or "") if isinstance(auth, dict) else ""
     conn = dict(existing or {})
+    prev_extra = conn.get("extra") if isinstance(conn.get("extra"), dict) else {}
+    if not prev_extra:
+        try:
+            prev_extra = json.loads(conn.get("extra") or "{}")
+            if not isinstance(prev_extra, dict):
+                prev_extra = {}
+        except (TypeError, ValueError):
+            prev_extra = {}
+    extra = {"plan": plan or prev_extra.get("plan", "")}
+    if prev_extra.get("flow") == "dynamic":
+        extra.update({"flow": "dynamic", "client_id": prev_extra.get("client_id", "")})
     conn.update({
         "provider": "codex", "access_token": access,
         "refresh_token": resp.get("refresh_token") or conn.get("refresh_token") or "",
         "expires_at": time.time() + float(resp.get("expires_in") or 3600),
         "account_id": account or conn.get("account_id") or "", "email": email or conn.get("email") or "",
-        "base_url": "https://chatgpt.com/backend-api/codex", "model": conn.get("model") or CODEX_DEFAULT_MODEL,
-        "extra": {"plan": plan},
+        "base_url": conn.get("base_url") or "https://chatgpt.com/backend-api/codex",
+        "model": conn.get("model") or CODEX_DEFAULT_MODEL,
+        "extra": extra,
     })
     return store.save(conn)
 
@@ -385,6 +417,78 @@ async def complete_codex_login(store: ConnectionStore, code: str | None = None,
         "grant_type": "authorization_code", "client_id": codex_client_id(), "code": code,
         "redirect_uri": CODEX_REDIRECT_URI, "code_verifier": row["verifier"],
     })
+
+
+def build_codex_dynamic_auth_url(state: str, verifier: str, host_id: str, nonce: str) -> str:
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return CODEX_DYNAMIC_AUTH_URL + "?" + urlencode({
+        "client_id": CODEX_DYNAMIC_CLIENT_ID, "agent_name_hint": "J-Rock", "ext_agent_host_id": host_id,
+        "response_type": "code", "redirect_uri": CODEX_DYNAMIC_REDIRECT_URI, "scope": CODEX_DYNAMIC_SCOPE,
+        "resource": CODEX_DYNAMIC_RESOURCE, "state": state, "nonce": nonce,
+        "code_challenge_method": "S256", "code_challenge": challenge,
+    })
+
+
+async def start_codex_dynamic(store: ConnectionStore) -> dict:
+    """NEW 'Sign in with ChatGPT' dynamic-registration flow (what current OpenCode uses). First sign-in
+    registers a user-owned client; OpenAI returns its issued client_id in the callback URL."""
+    verifier, _ = _pkce()
+    state = secrets.token_urlsafe(24)
+    host_id = f"urn:uuid:{uuid.uuid4()}"
+    # states row: verifier=PKCE verifier, device_code=ext_agent_host_id (repurposed fields, internal only)
+    store.save_state(state, "codex-dynamic", verifier=verifier, device_code=host_id, ttl=900)
+    return {"provider": "codex", "flow": "dynamic", "auth_url": build_codex_dynamic_auth_url(state, verifier, host_id, secrets.token_urlsafe(24)),
+            "state": state, "expires_in": 900,
+            "instruction": "Open the link, sign in with ChatGPT, then paste the FULL localhost callback URL back "
+                           "(it contains code + the issued client_id): 'oauth codex <paste>' in chat, or the gateway page."}
+
+
+async def complete_codex_dynamic(store: ConnectionStore, code: str | None = None,
+                                 redirect_url: str | None = None, state: str | None = None) -> dict:
+    issued_client_id = ""
+    if redirect_url:
+        q = parse_qs(urlparse(redirect_url).query)
+        if q.get("error"):
+            raise RuntimeError(f"ChatGPT sign-in was cancelled/failed: {(q.get('error_description') or q['error'])[0]}")
+        code = code or (q.get("code") or [""])[0]
+        state = state or (q.get("state") or [None])[0]
+        issued_client_id = (q.get("client_id") or [""])[0]
+    if not code:
+        raise ValueError("No code found. Paste the FULL http://127.0.0.1:1455/auth/callback?... URL (it also carries the issued client_id).")
+    if not issued_client_id:
+        raise RuntimeError("This callback has no client_id — paste the FULL redirect URL from the address bar, not just the code.")
+    row = store.pop_state(state, "codex-dynamic")
+    if not row or not row.get("verifier"):
+        raise RuntimeError("This login link has expired (15 min). Send 'oauth login codex' again and paste the new redirect URL.")
+    existing = {"provider": "codex", "base_url": CODEX_DYNAMIC_RESOURCE, "model": CODEX_DEFAULT_MODEL,
+                "extra": {"flow": "dynamic", "client_id": issued_client_id}}
+    return await _codex_token_exchange(store, {
+        "grant_type": "authorization_code", "client_id": issued_client_id, "code": code,
+        "code_verifier": row["verifier"], "redirect_uri": CODEX_DYNAMIC_REDIRECT_URI,
+        "resource": CODEX_DYNAMIC_RESOURCE,
+    }, existing=existing, token_url=CODEX_DYNAMIC_TOKEN_URL)
+
+
+async def refresh_codex_dynamic(store: ConnectionStore, conn: dict) -> dict:
+    try:
+        extra = json.loads(conn.get("extra") or "{}")
+    except (TypeError, ValueError):
+        extra = {}
+    issued = (extra.get("client_id") or "") if isinstance(extra, dict) else ""
+    if not issued or not conn.get("refresh_token"):
+        raise RuntimeError("Dynamic Codex connection has no issued client/refresh token; log in again: oauth login codex")
+    return await _codex_token_exchange(store, {
+        "grant_type": "refresh_token", "client_id": issued,
+        "refresh_token": conn["refresh_token"], "resource": CODEX_DYNAMIC_RESOURCE,
+    }, existing=conn, token_url=CODEX_DYNAMIC_TOKEN_URL)
+
+
+async def complete_codex_paste(store: ConnectionStore, code: str | None = None,
+                               redirect_url: str | None = None, state: str | None = None) -> dict:
+    """Paste completion dispatch: dynamic flow if one is pending, else legacy browser flow."""
+    if store.peek_state("codex-dynamic"):
+        return await complete_codex_dynamic(store, code=code, redirect_url=redirect_url, state=state)
+    return await complete_codex_login(store, code=code, redirect_url=redirect_url, state=state)
 
 
 async def start_codex_device(store: ConnectionStore) -> dict:

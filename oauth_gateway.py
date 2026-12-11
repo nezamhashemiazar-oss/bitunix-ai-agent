@@ -6,8 +6,9 @@ import secrets
 import hashlib
 import base64
 import asyncio
+import uuid
 from pathlib import Path
-from urllib.parse import urlencode, parse_qs
+from urllib.parse import urlencode, parse_qs, urlparse
 import httpx
 
 try:  # optional at import time: without cryptography the bot still runs (tokens kept as plain JSON + a loud warning)
@@ -157,6 +158,16 @@ async def _save_neon(all_tokens):
 CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CKXaXp7hrann"
 CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
 COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"        # VS Code GitHub Copilot app (device flow, no secret needed)
+
+
+# NEW 'Sign in with ChatGPT' dynamic-registration flow (current OpenCode): first sign-in presents
+# client_id=dynamic_agent_client; OpenAI returns an issued per-user client_id in the callback.
+CODEX_DYNAMIC_AUTH_URL = "https://auth.openai.com/api/accounts/authorize"
+CODEX_DYNAMIC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
+CODEX_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
+CODEX_DYNAMIC_REDIRECT_URI = "http://127.0.0.1:1455/auth/callback"
+CODEX_DYNAMIC_RESOURCE = "https://api.openai.com/v1"
+CODEX_DYNAMIC_SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 
 
 def _codex_client_id():
@@ -399,10 +410,19 @@ async def handle_callback(provider, code, state, user_id_hint=None):
     return user_id, provider
 
 
-async def exchange_code(state, code):
+async def exchange_code(state, code, client_id=""):
     """Finish a login by (state, code) alone — used by oauth_callback.py and main.py's /oauth/callback.
-    Routes to whichever provider actually started this login (pending_* browser flow or codex manual flow).
-    Returns (user_id, provider)."""
+    Routes to whichever provider actually started this login (pending_* browser flow, codex manual
+    flow, or codex dynamic sign-in). Returns (user_id, provider)."""
+    for f in DATA_DIR.glob("codex_dynamic_*.json"):
+        try:
+            if json.loads(f.read_text()).get("state") == state:
+                user_id = int(f.stem.split("_")[2])
+                pasted = f"http://127.0.0.1:1455/auth/callback?code={code}&state={state}&client_id={client_id}"
+                await exchange_codex_dynamic(user_id, pasted)
+                return user_id, "codex"
+        except Exception:
+            continue
     for f in DATA_DIR.glob("pending_*.json"):
         try:
             if json.loads(f.read_text()).get("state") == state:
@@ -439,6 +459,27 @@ async def refresh_token(user_id, provider):
     tok = all_tokens.get(f"{user_id}:{provider}")
     if not tok:
         return None
+    if tok.get("flow") == "dynamic" and tok.get("refresh_token") and tok.get("client_id"):
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(CODEX_DYNAMIC_TOKEN_URL, data={
+                "grant_type": "refresh_token", "client_id": tok["client_id"],
+                "refresh_token": tok["refresh_token"], "resource": CODEX_DYNAMIC_RESOURCE,
+            }, headers={"Accept": "application/json"})
+            try:
+                d = r.json()
+            except Exception:
+                return None
+        if not d.get("access_token"):
+            return None
+        tok["access_token"] = d["access_token"]
+        tok["refresh_token"] = d.get("refresh_token", tok["refresh_token"])
+        tok["id_token"] = d.get("id_token", tok.get("id_token"))
+        tok["account_id"] = _account_id_from_tokens(d["access_token"], d.get("id_token") or "") or tok.get("account_id", "")
+        tok["expires_at"] = time.time() + int(d.get("expires_in", 3600))
+        tok["updated"] = time.time()
+        all_tokens[f"{user_id}:{provider}"] = tok
+        _save_all(all_tokens)
+        return tok
     if provider == "github" and tok.get("github_token"):
         # Copilot tokens last ~30 min; mint a fresh one from the long-lived GitHub token.
         fresh = await _exchange_copilot_token(tok["github_token"])
@@ -496,15 +537,16 @@ async def list_models_for_provider(user_id, provider):
         return []
     cfg = PROVIDERS[provider]
     headers = {"Authorization": f"Bearer {tok['access_token']}", "Accept": "application/json"}
-    if provider == "codex":
+    models_url = CODEX_DYNAMIC_RESOURCE + "/models" if tok.get("flow") == "dynamic" else cfg["models_url"]
+    if provider == "codex" and tok.get("flow") != "dynamic":
         # The Codex backend wants the account header (and answers models only with a client version).
         if tok.get("account_id"):
             headers["ChatGPT-Account-Id"] = tok["account_id"]
         headers["originator"] = "codex_cli_rs"
     async with httpx.AsyncClient(timeout=30) as c:
         try:
-            r = await c.get(cfg["models_url"], headers=headers)
-            if r.status_code >= 400:
+            r = await c.get(models_url, headers=headers)
+            if r.status_code >= 400 and tok.get("flow") != "dynamic":
                 r = await c.get(f"{cfg['api_base']}/models", headers=headers)
             d = r.json()
             models = []
@@ -553,18 +595,22 @@ def _codex_device_headers():
             "originator": "codex_cli_rs"}
 
 
-async def _exchange_code_for_tokens(user_id, code, verifier, redirect_uri):
-    """Shared token exchange for the browser (paste) flow and the device flow."""
+async def _exchange_code_for_tokens(user_id, code, verifier, redirect_uri, client_id=None,
+                                    token_url=None, extra_fields=None, save_extra=None):
+    """Shared token exchange for the browser (paste), device, and dynamic sign-in flows."""
+    data = {
+        "grant_type": "authorization_code",
+        "code": code.strip(),
+        "client_id": client_id or PROVIDERS["codex"]["client_id"],
+        "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
+    }
+    if extra_fields:
+        data.update(extra_fields)
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.post(
-            PROVIDERS["codex"]["token_url"],
-            data={
-                "grant_type": "authorization_code",
-                "code": code.strip(),
-                "client_id": PROVIDERS["codex"]["client_id"],
-                "redirect_uri": redirect_uri,
-                "code_verifier": verifier,
-            },
+            token_url or PROVIDERS["codex"]["token_url"],
+            data=data,
             headers={"Accept": "application/json"},
         )
         try:
@@ -585,6 +631,8 @@ async def _exchange_code_for_tokens(user_id, code, verifier, redirect_uri):
         "user_id": user_id,
         "updated": time.time(),
     }
+    if save_extra:
+        token_data.update(save_extra)
     all_tokens = _load_all()
     all_tokens[f"{user_id}:codex"] = token_data
     all_tokens[f"{user_id}:default"] = "codex"
@@ -601,6 +649,73 @@ async def exchange_codex_manual(user_id, code):
         user_id, code, saved["verifier"], "http://localhost:1455/auth/callback")
     f.unlink(missing_ok=True)
     return token_data
+
+
+def _dynamic_pending_file(user_id):
+    return DATA_DIR / f"codex_dynamic_{user_id}.json"
+
+
+async def start_codex_dynamic(user_id):
+    """NEW 'Sign in with ChatGPT' flow: authorize with client_id=dynamic_agent_client; OpenAI registers
+    a user-owned client and returns its issued id in the callback (which the user pastes back)."""
+    verifier, challenge = _pkce()
+    state = secrets.token_urlsafe(24)
+    _dynamic_pending_file(user_id).write_text(json.dumps({
+        "verifier": verifier, "state": state, "nonce": secrets.token_urlsafe(24),
+        "host_id": f"urn:uuid:{uuid.uuid4()}", "created": time.time(),
+    }))
+    params = {
+        "client_id": CODEX_DYNAMIC_CLIENT_ID, "agent_name_hint": "J-Rock",
+        "ext_agent_host_id": json.loads(_dynamic_pending_file(user_id).read_text())["host_id"],
+        "response_type": "code", "redirect_uri": CODEX_DYNAMIC_REDIRECT_URI,
+        "scope": CODEX_DYNAMIC_SCOPE, "resource": CODEX_DYNAMIC_RESOURCE,
+        "state": state, "nonce": json.loads(_dynamic_pending_file(user_id).read_text())["nonce"],
+        "code_challenge": challenge, "code_challenge_method": "S256",
+    }
+    return f"{CODEX_DYNAMIC_AUTH_URL}?{urlencode(params)}"
+
+
+async def exchange_codex_dynamic(user_id, pasted):
+    """Finish dynamic sign-in from a pasted callback URL (preferred) or bare code (needs client_id in URL)."""
+    f = _dynamic_pending_file(user_id)
+    if not f.exists():
+        raise RuntimeError("No ChatGPT sign-in started, tap Codex in /login first")
+    saved = json.loads(f.read_text())
+    text = (pasted or "").strip()
+    code, issued = "", ""
+    if "code=" in text:
+        q = parse_qs(urlparse(text).query)
+        if q.get("error"):
+            raise RuntimeError(f"Sign-in failed: {(q.get('error_description') or q['error'])[0]}")
+        code = (q.get("code") or [""])[0]
+        issued = (q.get("client_id") or [""])[0]
+        if q.get("state") and saved.get("state") and q["state"][0] != saved["state"]:
+            raise RuntimeError("State mismatch — paste the redirect URL from THIS sign-in attempt (start again with /login -> Codex).")
+    else:
+        code = text.split()[0] if text.split() else ""
+    if not code:
+        raise RuntimeError("Paste the FULL redirect URL from the address bar (it contains code + client_id).")
+    if not issued:
+        raise RuntimeError("This callback has no client_id — paste the FULL redirect URL, not just the code.")
+    token_data = await _exchange_code_for_tokens(
+        user_id, code, saved["verifier"], CODEX_DYNAMIC_REDIRECT_URI,
+        client_id=issued, token_url=CODEX_DYNAMIC_TOKEN_URL,
+        extra_fields={"resource": CODEX_DYNAMIC_RESOURCE},
+        save_extra={"flow": "dynamic", "client_id": issued})
+    f.unlink(missing_ok=True)
+    return token_data
+
+
+async def exchange_codex_paste(user_id, pasted):
+    """Dispatch a pasted Codex callback: dynamic pending -> dynamic exchange, else legacy manual."""
+    if _dynamic_pending_file(user_id).exists():
+        return await exchange_codex_dynamic(user_id, pasted)
+    text = (pasted or "").strip()
+    if "code=" in text:
+        q = parse_qs(urlparse(text).query)
+        if q.get("code"):
+            text = q["code"][0]
+    return await exchange_codex_manual(user_id, text)
 
 
 def _device_interval(raw) -> float:

@@ -245,7 +245,8 @@ class Agent:
             self.store.set("LLM_BASE_URL", conn.get("base_url") or "")
             self.store.set("LLM_MODEL", conn.get("model") or "auto")
         else:
-            self.store.set("LLM_BASE_URL", "")
+            # codex legacy -> backend-api/codex URL; codex dynamic -> https://api.openai.com/v1 (kept in the connection)
+            self.store.set("LLM_BASE_URL", conn.get("base_url") or "")
             if conn.get("model"):
                 self.store.set("LLM_MODEL", conn["model"])
         err = self.reload_settings("LLM_PROVIDER")
@@ -397,8 +398,8 @@ class Agent:
         args = rest.split()
         cmd = args[0].lower() if args else ""
         help_text = ("OAuth connections (no client id or key in .env needed):\n"
-                     "oauth login codex — ChatGPT/Codex device-code login (open auth.openai.com/codex/device, enter code, then 'oauth codex done')\n"
-                     "oauth login codex browser + oauth codex <paste> — browser login with pasted localhost:1455 URL/code\n"
+                     "oauth login codex — Sign in with ChatGPT (link, then paste the FULL callback URL back: oauth codex <paste>)\n"
+                     "oauth login codex device + oauth codex done — device-code login; oauth login codex browser — legacy browser login\n"
                      "oauth login copilot — GitHub Copilot device login, then: oauth copilot done\n"
                      "oauth gateway add <base_url> [key] [model] — e.g. oauth gateway add http://127.0.0.1:20128/v1\n"
                      "oauth list | oauth activate <provider-or-id> | oauth disconnect [provider-or-id]\n"
@@ -420,26 +421,35 @@ class Agent:
             if cmd == "login":
                 target = normalize_provider(args[1]) if len(args) > 1 else ""
                 if target == "codex":
-                    if len(args) > 2 and args[2].lower() == "browser":
+                    sub = args[2].lower() if len(args) > 2 else ""
+                    if sub == "browser":
                         res = await oauth_mod.start_codex_login(self.oauth)
-                        return ("Codex browser login — open this link and sign in (client id is built in, nothing to put in .env):\n"
+                        return ("Codex browser login (legacy) — open this link and sign in:\n"
                                 f"{res['auth_url']}\n\n"
                                 "After login the browser lands on a localhost:1455 page that may not load — that's fine: "
                                 "copy the FULL URL from the address bar and send it back here:\n"
                                 "oauth codex <pasted-url>   (valid 15 minutes)")
-                    try:
-                        res = await oauth_mod.start_codex_device(self.oauth)
-                    except Exception as e:  # device endpoint unreachable from this server: browser flow still works
-                        res = await oauth_mod.start_codex_login(self.oauth)
-                        return (f"⚠️ Codex device login unavailable ({str(e)[:160]}). Browser login instead:\n"
-                                f"{res['auth_url']}\n\n"
-                                "Sign in, copy the FULL localhost:1455 URL from the address bar, then send:\n"
-                                "oauth codex <pasted-url>")
-                    return ("Codex login (device code — no redirect, works on phone; client id built in):\n"
-                            f"1. Open {res['verification_uri']}\n"
-                            f"2. Sign in and enter this code: {res['user_code']}\n"
-                            "3. Then send: oauth codex done\n\n"
-                            "(Prefer the browser paste flow? Send: oauth login codex browser)")
+                    if sub == "device":
+                        try:
+                            res = await oauth_mod.start_codex_device(self.oauth)
+                        except Exception as e:
+                            res = await oauth_mod.start_codex_dynamic(self.oauth)
+                            return (f"⚠️ Codex device login unavailable ({str(e)[:160]}). Sign-in link instead:\n"
+                                    f"{res['auth_url']}\n\n"
+                                    "Sign in, then copy the FULL callback URL from the address bar and send:\n"
+                                    "oauth codex <pasted-url>")
+                        return ("Codex login (device code):\n"
+                                f"1. Open {res['verification_uri']}\n"
+                                f"2. Sign in and enter this code: {res['user_code']}\n"
+                                "3. Then send: oauth codex done")
+                    # Default: NEW dynamic 'Sign in with ChatGPT' flow (what current OpenCode uses).
+                    res = await oauth_mod.start_codex_dynamic(self.oauth)
+                    return ("Codex login — open this link and sign in with ChatGPT:\n"
+                            f"{res['auth_url']}\n\n"
+                            "After sign-in the browser lands on a 127.0.0.1:1455 page that may not load — that's fine: "
+                            "copy the FULL URL from the address bar (it contains code + client_id) and send it back here:\n"
+                            "oauth codex <pasted-url>   (valid 15 minutes)\n"
+                            "(Alternatives: 'oauth login codex device' for a device code, 'oauth login codex browser' for legacy browser login)")
                 if target == "copilot":
                     res = await oauth_mod.start_copilot_login(self.oauth)
                     return ("GitHub Copilot login — open this link and enter the code (no client id needed):\n"
@@ -460,7 +470,7 @@ class Agent:
                 return self.activate_connection(res)
             if cmd == "codex" and len(args) > 1 and args[1].lower() not in ("done", "poll", "check"):
                 paste = " ".join(args[1:])
-                conn = await oauth_mod.complete_codex_login(
+                conn = await oauth_mod.complete_codex_paste(
                     self.oauth, redirect_url=paste if paste.startswith("http") else None,
                     code=None if paste.startswith("http") else paste)
                 return self.activate_connection(conn)

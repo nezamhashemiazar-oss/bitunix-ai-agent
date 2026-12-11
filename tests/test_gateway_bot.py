@@ -142,6 +142,32 @@ async def test_codex_device_flow(gwmod, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_codex_dynamic_flow_and_refresh(gwmod, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+    access = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-dyn1"}})
+    _fake_client(monkeypatch, gwmod, post_map={
+        "api/accounts/oauth/token": [FakeResp({"access_token": access, "refresh_token": "rt-1", "expires_in": 3600}),
+                                     FakeResp({"access_token": access, "refresh_token": "rt-2", "expires_in": 3600})],
+    })
+    url = await gwmod.start_codex_dynamic(41)
+    q = parse_qs(urlparse(url).query)
+    assert q["client_id"][0] == "dynamic_agent_client"
+    assert "chatgpt.tokens.use.direct" in q["scope"][0] and q["resource"][0] == "https://api.openai.com/v1"
+    assert q["redirect_uri"][0] == "http://127.0.0.1:1455/auth/callback"
+    state = q["state"][0]
+    pasted = f"http://127.0.0.1:1455/auth/callback?code=zz&state={state}&client_id=issued-41"
+    tok = await gwmod.exchange_codex_paste(41, pasted)
+    assert tok["flow"] == "dynamic" and tok["client_id"] == "issued-41" and tok["account_id"] == "acc-dyn1"
+    assert gwmod.get_default_provider(41) == "codex"
+    # expiry -> refresh uses the ISSUED client id at the accounts token endpoint
+    all_toks = gwmod._load_all()
+    all_toks["41:codex"]["expires_at"] = time.time() - 10
+    gwmod._save_all(all_toks)
+    refreshed = await gwmod.get_valid_token(41, "codex")
+    assert refreshed["access_token"] == access and refreshed["refresh_token"] == "rt-2"
+
+
+@pytest.mark.asyncio
 async def test_codex_manual_stores_account_id(gwmod, monkeypatch):
     (gwmod.DATA_DIR / "codex_88.json").write_text(json.dumps(
         {"verifier": "v" * 43, "state": "s" * 8, "created": time.time()}))
@@ -216,11 +242,11 @@ async def test_codex_handler_accepts_full_redirect_url(tgmod, gwmod, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_telegram_codex_button_starts_device_flow(tgmod, gwmod, monkeypatch):
+async def test_telegram_codex_button_starts_dynamic_signin(tgmod, gwmod, monkeypatch):
     async def fake_start(user_id):
-        return "https://auth.openai.com/codex/device", "CODE-77"
+        return "https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&state=s1"
 
-    monkeypatch.setattr(gwmod, "start_codex_device", fake_start)
+    monkeypatch.setattr(gwmod, "start_codex_dynamic", fake_start)
     captured = {}
 
     async def answer():
@@ -231,9 +257,9 @@ async def test_telegram_codex_button_starts_device_flow(tgmod, gwmod, monkeypatc
 
     q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=66), data="oauth_login:codex")
     await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
-    assert "CODE-77" in captured["text"]
+    assert "Sign in with ChatGPT" in captured["text"] and "/codex <pasted-full-url>" in captured["text"]
     datas = [b.callback_data for row in captured["reply_markup"].inline_keyboard for b in row if b.callback_data]
-    assert "oauth_codex_done" in datas and "oauth_codex_browser" in datas
+    assert "oauth_codex_device" in datas and "oauth_codex_browser" in datas
 
 
 @pytest.mark.asyncio

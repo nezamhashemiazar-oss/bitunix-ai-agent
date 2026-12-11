@@ -57,20 +57,15 @@ async def codex_code_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user_id = update.effective_user.id
     if not context.args:
         await update.message.reply_text(
-            "Usage: /codex PASTE_CODE_HERE\n"
-            "Paste just the code, or the full http://localhost:1455/auth/callback?code=...&state=... URL "
-            "from your address bar (works either way).")
+            "Usage: /codex PASTE_THE_FULL_REDIRECT_URL\n"
+            "Paste the FULL callback URL from the address bar (…/auth/callback?code=...&state=...&client_id=...). "
+            "For the legacy browser login, just the code also works.")
         return
-    code = " ".join(context.args).strip()
-    if "code=" in code:
-        try:
-            q = parse_qs(urlparse(code).query)
-            if "code" in q:
-                code = q["code"][0]
-        except Exception:
-            pass
+    pasted = " ".join(context.args).strip()
     try:
-        await oauth.exchange_codex_manual(user_id, code)
+        # Dispatches itself: dynamic sign-in pending -> dynamic exchange (needs the FULL url incl.
+        # client_id), otherwise legacy manual exchange (bare code also works there).
+        await oauth.exchange_codex_paste(user_id, pasted)
         await update.message.reply_text("✅ Logged in to Codex!\n\nNow do /login -> My Models")
     except Exception as e:
         await update.message.reply_text(f"❌ {e}")
@@ -172,33 +167,47 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "`/codex <pasted-url>`  (or just the code)",
                     reply_markup=kb)
         return
+    if data == "oauth_codex_device":
+        try:
+            verify_url, user_code = await oauth.start_codex_device(user_id)
+        except Exception as e:
+            await _edit(q, f"❌ Codex device login could not start: {e}")
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔐 Open auth.openai.com/codex/device", url=verify_url)],
+            [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_codex_done")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+        ])
+        await _edit(q,
+                    "**Codex Login (device code)**\n\n"
+                    "1. Tap **🔐 Open auth.openai.com/codex/device**\n"
+                    f"2. Sign in and enter this code: `{user_code}`\n"
+                    "3. Tap **✅ I've entered the code — Connect** below",
+                    reply_markup=kb)
+        return
     if data.startswith("oauth_login:"):
         provider = data.split(":", 1)[1]
         if provider == "codex":
-            # DEVICE flow first: no redirect_uri at all (the browser flow's invalid_authorize_client
-            # cannot happen) and it works best on a phone. Browser paste stays as fallback.
+            # NEW dynamic 'Sign in with ChatGPT' flow (what current OpenCode uses and what works for
+            # users where the legacy authorize URL gets invalid_authorize_client).
             try:
-                verify_url, user_code = await oauth.start_codex_device(user_id)
-                kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔐 Open auth.openai.com/codex/device", url=verify_url)],
-                    [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_codex_done")],
-                    [InlineKeyboardButton("🌐 Browser login instead", callback_data="oauth_codex_browser")],
-                    [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
-                ])
-                await _edit(q,
-                            "**Codex Login (device code — no redirect, works on phone)**\n\n"
-                            "1. Tap **🔐 Open auth.openai.com/codex/device**\n"
-                            f"2. Sign in and enter this code: `{user_code}`\n"
-                            "3. Tap **✅ I've entered the code — Connect** below",
-                            reply_markup=kb)
+                url = await oauth.start_codex_dynamic(user_id)
             except Exception as e:
-                await _edit(q,
-                            f"⚠️ Device login could not start ({e}).\n\n"
-                            "Use the browser login instead:",
-                            reply_markup=InlineKeyboardMarkup([
-                                [InlineKeyboardButton("🌐 Browser login (paste)", callback_data="oauth_codex_browser")],
-                                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
-                            ]))
+                await _edit(q, f"❌ Codex sign-in failed to start: {e}")
+                return
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔐 Sign in with ChatGPT", url=url)],
+                [InlineKeyboardButton("⌨️ Device code instead", callback_data="oauth_codex_device")],
+                [InlineKeyboardButton("🌐 Legacy browser login", callback_data="oauth_codex_browser")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q,
+                        "**Sign in with ChatGPT**\n\n"
+                        "1. Tap **🔐 Sign in with ChatGPT** and sign in\n"
+                        "2. Browser lands on a `127.0.0.1:1455/auth/callback?...` page that may not load — **that's normal**\n"
+                        "3. Copy the **FULL URL** from the address bar and send it here:\n"
+                        "`/codex <pasted-full-url>`",
+                        reply_markup=kb)
             return
         if provider == "github":
             # Copilot DEVICE flow with the built-in public client id — no GITHUB_CLIENT_ID/SECRET in .env.

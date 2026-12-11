@@ -28,7 +28,7 @@ async def oauth_callback(request):
     try:
         # exchange_code routes by the pending file that owns this state (the old loop tried every
         # provider with every code and could burn a single-use code on the wrong token endpoint).
-        user_id, prov = await oauth.exchange_code(state, code)
+        user_id, prov = await oauth.exchange_code(state, code, q.get("client_id", [""])[0])
         return web.Response(text=f"✅ Logged in to {prov}! Go back to Telegram.", status=200)
     except Exception as e:
         return web.Response(text=f"❌ Login failed: {e}", status=400)
@@ -53,7 +53,7 @@ async def main():
     tg_app.add_handler(CommandHandler("start", start_cmd))
     tg_app.add_handler(CommandHandler("login", login_menu))
     tg_app.add_handler(CommandHandler("codex", codex_code_handler))
-    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|codex_browser|logout_menu)"))
+    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|codex_device|codex_browser|logout_menu)"))
     tg_app.add_handler(CallbackQueryHandler(on_logout, pattern=r"^oauth_logout:"))
     await tg_app.initialize()
     await tg_app.bot.delete_webhook(drop_pending_updates=True)

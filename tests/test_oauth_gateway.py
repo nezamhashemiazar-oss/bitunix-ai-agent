@@ -210,7 +210,7 @@ async def test_oauth_login_codex_device_flow_from_chat(monkeypatch):
     monkeypatch.setattr(oauth_mod, "_post_form", fake_post_form)
     a = _agent()
     try:
-        r1 = await a._local_command("oauth login codex")
+        r1 = await a._local_command("oauth login codex device")
         assert "auth.openai.com/codex/device" in r1 and "WXYZ-9876" in r1
         assert "oauth/authorize" not in r1
         pending = await a._local_command("oauth codex done")
@@ -218,6 +218,36 @@ async def test_oauth_login_codex_device_flow_from_chat(monkeypatch):
         reply = await a._local_command("oauth codex done")
         assert "Brain connected: codex" in reply
         assert a.llm.provider == "codex" and a.llm.account_id == "acc-dev"
+    finally:
+        await a.stop()
+
+
+@pytest.mark.asyncio
+async def test_oauth_login_codex_dynamic_from_chat(monkeypatch):
+    """Default `oauth login codex` = NEW dynamic 'Sign in with ChatGPT' flow (what current OpenCode uses)."""
+    access = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-dyn"}, "email": "x@y.z"})
+
+    async def fake_post_form(url, data, headers=None):
+        assert url == oauth_mod.CODEX_DYNAMIC_TOKEN_URL, url
+        assert data["client_id"] == "issued-9" and data["resource"] == oauth_mod.CODEX_DYNAMIC_RESOURCE
+        assert data["redirect_uri"] == oauth_mod.CODEX_DYNAMIC_REDIRECT_URI and data["code"] == "zz"
+        return {"access_token": access, "refresh_token": "rt-dyn", "expires_in": 3600}
+
+    monkeypatch.setattr(oauth_mod, "_post_form", fake_post_form)
+    a = _agent()
+    try:
+        r1 = await a._local_command("oauth login codex")
+        assert "/api/accounts/authorize" in r1 and "dynamic_agent_client" in r1
+        assert "chatgpt.tokens.use.direct" in r1
+        url = next(line for line in r1.splitlines() if line.startswith("http"))
+        state = parse_qs(urlparse(url).query)["state"][0]
+        reply = await a._local_command(
+            f"oauth codex http://127.0.0.1:1455/auth/callback?code=zz&state={state}&client_id=issued-9")
+        assert "Brain connected: codex" in reply
+        assert a.llm.provider == "codex" and a.llm.account_id == "acc-dyn"
+        assert a.llm.base_url == "https://api.openai.com/v1"   # dynamic tokens live on the API resource
+        conn = a.oauth.latest("codex")
+        assert json.loads(conn["extra"])["flow"] == "dynamic"
     finally:
         await a.stop()
 
