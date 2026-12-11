@@ -45,7 +45,11 @@ log = logging.getLogger("bitunix.oauth")
 CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
 CODEX_CLIENT_ID_TYPO = "app_EMoamEEZ73f0CKXaXp7hrann"  # uppercase-K misspelling: dead client, never use
-COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"   # VS Code's GitHub Copilot OAuth app (device flow)
+# GitHub Copilot DEVICE flow client: OpenCode's Copilot client (opencode provider/github-copilot.ts clientID).
+# Live-probed: POST /login/device/code with this id -> 200 + device_code; the VS Code app id below returns
+# 404 Not Found (that app has no device flow) — the "GitHub login could not start: {'error': 'Not Found'}" bug.
+COPILOT_CLIENT_ID_DEFAULT = "Ov23li8tweQw6odWQebz"
+COPILOT_CLIENT_ID_DEAD = "Iv1.b507a08c87ec62998a0"   # VS Code Copilot app: device endpoint 404s for it, never use
 
 CODEX_AUTH_URL = "https://auth.openai.com/oauth/authorize"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -75,6 +79,7 @@ CODEX_DYNAMIC_SCOPE = "openid profile email offline_access resource.invoke chatg
 COPILOT_DEVICE_URL = "https://github.com/login/device/code"
 COPILOT_TOKEN_URL = "https://github.com/login/oauth/access_token"
 COPILOT_EXCHANGE_URL = "https://api.github.com/copilot_internal/v2/token"
+COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
 COPILOT_BASE_URL = "https://api.githubcopilot.com"
 COPILOT_DEFAULT_MODEL = "gpt-4o"
 
@@ -104,7 +109,12 @@ def codex_client_id() -> str:
 
 
 def copilot_client_id() -> str:
-    return (os.getenv("GITHUB_COPILOT_CLIENT_ID") or os.getenv("COPILOT_CLIENT_ID") or "").strip() or COPILOT_CLIENT_ID_DEFAULT
+    env = (os.getenv("GITHUB_COPILOT_CLIENT_ID") or os.getenv("COPILOT_CLIENT_ID") or "").strip()
+    if env == COPILOT_CLIENT_ID_DEAD:
+        log.warning("GITHUB_COPILOT_CLIENT_ID is the VS Code Copilot app (device endpoint 404s); "
+                    "using the built-in OpenCode Copilot client %s instead — delete that env var.", COPILOT_CLIENT_ID_DEFAULT)
+        return COPILOT_CLIENT_ID_DEFAULT
+    return env or COPILOT_CLIENT_ID_DEFAULT
 
 
 def mask_token(token: str | None) -> str:
@@ -574,13 +584,31 @@ async def start_copilot_login(store: ConnectionStore) -> dict:
             "instruction": "Open the verification link, enter the code, then send 'oauth copilot done'."}
 
 
+async def _copilot_user_info(github_token: str) -> dict | None:
+    """Current OpenCode method: GET copilot_internal/user with the GitHub token itself returns
+    {chat_enabled, endpoints:{api}} — the account's Copilot API endpoint. None on any failure."""
+    try:
+        user = await _get_json(COPILOT_USER_URL, headers={
+            "Authorization": f"Bearer {github_token}", "Accept": "application/json",
+            "X-GitHub-Api-Version": "2025-04-01",
+        })
+    except Exception:  # noqa: BLE001 - lookup is best-effort fallback; caller reports the combined failure
+        return None
+    return user if isinstance(user, dict) else None
+
+
+def _copilot_entitlement_error(user: dict | None) -> str | None:
+    """Mirror OpenCode copilotEntitlementError: explicit chat_enabled=False is the only denial signal."""
+    if not isinstance(user, dict) or user.get("chat_enabled") is not False:
+        return None
+    if user.get("can_signup_for_limited"):
+        return ("This GitHub account is not signed up for GitHub Copilot. Sign up for Copilot Free at "
+                "https://github.com/features/copilot/plans and connect again.")
+    return ("This GitHub account does not have GitHub Copilot access. It needs an active Copilot "
+            "subscription or a seat assigned by an organization.")
+
+
 async def exchange_copilot_token(store: ConnectionStore, conn: dict, github_token: str) -> dict:
-    resp = await _get_json(COPILOT_EXCHANGE_URL, headers={
-        "Authorization": f"token {github_token}", "Editor-Version": "vscode/1.0.0",
-        "Copilot-Integration-Id": "vscode-chat", "X-GitHub-Api-Version": "2025-04-01",
-    })
-    if not resp.get("token"):
-        raise RuntimeError(f"Copilot token exchange failed: {str(resp)[:300]}")
     try:
         extra = json.loads(conn.get("extra") or "{}")
         if not isinstance(extra, dict):
@@ -589,9 +617,33 @@ async def exchange_copilot_token(store: ConnectionStore, conn: dict, github_toke
         extra = {}
     extra["github_token"] = github_token
     updated = dict(conn)
-    updated.update({"provider": "copilot", "access_token": resp["token"],
-                    "expires_at": float(resp.get("expires_at") or 0),
-                    "base_url": COPILOT_BASE_URL, "model": conn.get("model") or COPILOT_DEFAULT_MODEL,
+    resp: dict = {}
+    try:
+        resp = await _get_json(COPILOT_EXCHANGE_URL, headers={
+            "Authorization": f"token {github_token}", "Editor-Version": "vscode/1.0.0",
+            "Copilot-Integration-Id": "vscode-chat", "X-GitHub-Api-Version": "2025-04-01",
+        })
+    except Exception:  # noqa: BLE001 - fall through to the direct-token method below
+        resp = {}
+    if isinstance(resp, dict) and resp.get("token"):
+        updated.update({"provider": "copilot", "access_token": resp["token"],
+                        "expires_at": float(resp.get("expires_at") or 0),
+                        "base_url": COPILOT_BASE_URL, "model": conn.get("model") or COPILOT_DEFAULT_MODEL,
+                        "extra": extra})
+        return store.save(updated)
+    # Fallback (current OpenCode): use the GitHub token directly against the account endpoint.
+    user = await _copilot_user_info(github_token)
+    denied = _copilot_entitlement_error(user)
+    if denied:
+        raise RuntimeError(denied)
+    if not user:
+        raise RuntimeError(f"Copilot token exchange failed: {str(resp)[:300]} "
+                           "(and the Copilot user lookup failed — is Copilot enabled on this account?)")
+    endpoint = ((user.get("endpoints") or {}).get("api") or COPILOT_BASE_URL).rstrip("/")
+    extra["direct_github_token"] = True
+    updated.update({"provider": "copilot", "access_token": github_token,
+                    "expires_at": 0,   # device-flow GitHub tokens do not expire here; fresh_token returns as-is
+                    "base_url": endpoint, "model": conn.get("model") or COPILOT_DEFAULT_MODEL,
                     "extra": extra})
     return store.save(updated)
 

@@ -53,7 +53,7 @@ async def main():
     tg_app.add_handler(CommandHandler("start", start_cmd))
     tg_app.add_handler(CommandHandler("login", login_menu))
     tg_app.add_handler(CommandHandler("codex", codex_code_handler))
-    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|codex_device|codex_browser|logout_menu)"))
+    tg_app.add_handler(CallbackQueryHandler(on_oauth_button, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|opencode_done|codex_device|codex_browser|logout_menu)"))
     tg_app.add_handler(CallbackQueryHandler(on_logout, pattern=r"^oauth_logout:"))
     await tg_app.initialize()
     await tg_app.bot.delete_webhook(drop_pending_updates=True)

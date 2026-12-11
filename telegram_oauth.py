@@ -134,6 +134,26 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         await _edit(q, "✅ Logged in to GitHub Copilot!\n\nNow pick your default model:", reply_markup=kb)
         return
+    if data == "oauth_opencode_done":
+        try:
+            res = await oauth.poll_opencode_device(user_id)
+        except Exception as e:
+            await _edit(q, f"❌ {e}")
+            return
+        if isinstance(res, dict) and res.get("pending"):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_opencode_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q, "⏳ Still waiting for approval on opencode.ai/console/device. "
+                           "Enter the code there, then tap Connect again.", reply_markup=kb)
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 My Models", callback_data="oauth_models")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+        ])
+        await _edit(q, "✅ Logged in to OpenCode Console!\n\nNow pick your default model:", reply_markup=kb)
+        return
     if data == "oauth_codex_done":
         try:
             res = await oauth.poll_codex_device(user_id)
@@ -217,8 +237,28 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "start again with one of the two options above.",
                         reply_markup=kb)
             return
+        if provider == "opencode":
+            # OpenCode Console = DEVICE flow (opencode-cli client). There is no
+            # opencode.ai/oauth/authorize page (404) — never send users to the generic browser flow.
+            try:
+                verify_url, user_code = await oauth.start_opencode_device(user_id)
+            except Exception as e:
+                await _edit(q, f"❌ OpenCode device login could not start: {e}")
+                return
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔐 Open opencode.ai device page", url=verify_url)],
+                [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_opencode_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q,
+                        "**OpenCode Console Login (device code)**\n\n"
+                        "1. Tap **🔐 Open opencode.ai device page** and sign in to OpenCode Console\n"
+                        f"2. Enter this code: `{user_code}`\n"
+                        "3. Tap **✅ I've entered the code — Connect** below",
+                        reply_markup=kb)
+            return
         if provider == "github":
-            if oauth.PROVIDERS["github"].get("client_secret"):
+            if oauth.PROVIDERS["github"].get("own_app"):
                 # User's OWN GitHub OAuth app (GITHUB_CLIENT_ID/SECRET in .env): browser flow back to
                 # OUR public domain callback — that registration is theirs, so the domain is correct.
                 url, _state = oauth.start_login(user_id, provider, PUBLIC_CALLBACK_URI)

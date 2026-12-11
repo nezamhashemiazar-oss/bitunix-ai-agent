@@ -60,6 +60,7 @@ def _fake_client(monkeypatch, gw, post_map=None, get_map=None):
 
         async def post(self, url, data=None, headers=None, **kw):
             gw.__dict__.setdefault("_seen_headers", []).append((url, headers or {}))
+            gw.__dict__.setdefault("_seen_data", []).append((url, data if data is not None else kw.get("json")))
             return take(post_map, url)
 
         async def get(self, url, headers=None):
@@ -83,6 +84,13 @@ def test_codex_client_id_is_the_real_muse_one(gwmod, monkeypatch):
     assert gwmod.PROVIDERS["codex"]["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrann"
     assert gwmod.CODEX_CLIENT_ID_TYPO == "app_EMoamEEZ73f0CKXaXp7hrann"  # the dead misspelling we shipped
     assert gwmod.PROVIDERS["github"]["client_id"]     # built in: no GITHUB_CLIENT_ID in .env needed
+    # Copilot device client is OpenCode's (live: /login/device/code -> 200). The VS Code app id
+    # 404s there — "GitHub device login could not start: {'error': 'Not Found'}".
+    assert gwmod.PROVIDERS["github"]["client_id"] == "Ov23li8tweQw6odWQebz"
+    assert gwmod.COPILOT_CLIENT_ID_DEAD == "Iv1.b507a08c87ec62998a0"
+    monkeypatch.setenv("GITHUB_CLIENT_ID", gwmod.COPILOT_CLIENT_ID_DEAD)
+    assert gwmod._copilot_client_id() == gwmod.COPILOT_CLIENT_ID_DEFAULT   # dead VS Code id in env ignored
+    monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)
     assert gwmod.PROVIDERS["github"].get("device_flow") is True
     with pytest.raises(RuntimeError, match="device"):
         gwmod.start_login(1, "github", "https://example.invalid/callback")
@@ -95,11 +103,16 @@ def test_codex_client_id_is_the_real_muse_one(gwmod, monkeypatch):
 
 
 def test_github_generic_flow_uses_public_domain_only_with_own_oauth_app(gwmod):
-    """Separation: GitHub with OWN OAuth app (client secret in .env) -> public domain callback is correct.
-    Without it, GitHub stays device-flow. Codex never uses the domain (covered above)."""
+    """Separation: GitHub with OWN OAuth app (client id AND secret in .env) -> public domain callback
+    is correct. Secret alone must NOT hijack login into the browser flow (it would use the built-in
+    device client with a redirect_uri that app never registered). Without own_app, GitHub stays
+    device-flow. Codex never uses the domain (covered above)."""
     from urllib.parse import parse_qs, urlparse
     domain_cb = "https://trad.jrockmachine.dpdns.org/oauth/callback"
     gwmod.PROVIDERS["github"]["client_secret"] = "test-secret"
+    with pytest.raises(RuntimeError, match="device login"):
+        gwmod.start_login(7, "github", domain_cb)   # secret without own client id: still device flow
+    gwmod.PROVIDERS["github"]["own_app"] = True
     url, _ = gwmod.start_login(7, "github", domain_cb)
     assert parse_qs(urlparse(url).query)["redirect_uri"][0] == domain_cb
 
@@ -266,6 +279,84 @@ async def test_github_copilot_device_flow_and_refresh(gwmod, monkeypatch):
     gwmod._save_all(all_toks)
     refreshed = await gwmod.get_valid_token(55, "github")
     assert refreshed["access_token"] == "cop-2"
+    # device start/poll must present the OpenCode Copilot client id (the VS Code id 404s live)
+    sent = [d for _u, d in gwmod._seen_data if isinstance(d, dict)]
+    assert sent and all(d.get("client_id") == "Ov23li8tweQw6odWQebz" for d in sent if "client_id" in d)
+
+
+@pytest.mark.asyncio
+async def test_github_copilot_direct_fallback_when_v2_exchange_fails(gwmod, monkeypatch):
+    """Current OpenCode method: if the v2 token exchange yields nothing, use the GitHub token
+    directly with the account endpoint from copilot_internal/user."""
+    _fake_client(monkeypatch, gwmod,
+                 post_map={
+                     "device/code": [FakeResp({"device_code": "dev-2", "user_code": "ABCD-1",
+                                               "verification_uri": "https://github.com/login/device",
+                                               "interval": 5, "expires_in": 900})],
+                     "oauth/access_token": [FakeResp({"access_token": "gh-token-2"})],
+                 },
+                 get_map={
+                     "copilot_internal/v2/token": [FakeResp({"message": "nope"}, 401)],
+                     "copilot_internal/user": [FakeResp({"chat_enabled": True,
+                                                         "endpoints": {"api": "https://api.githubcopilot.com/"}})],
+                 })
+    await gwmod.start_github_device(56)
+    tok = await gwmod.poll_github_device(56)
+    assert tok["access_token"] == "gh-token-2" and tok["direct"] is True
+    assert tok["api_base"] == "https://api.githubcopilot.com" and tok["expires_at"] == 0
+    # direct tokens never "refresh" via the v2 exchange
+    assert (await gwmod.get_valid_token(56, "github"))["access_token"] == "gh-token-2"
+
+
+# --------------------------------------------------------------------------- OpenCode Console device flow
+
+@pytest.mark.asyncio
+async def test_opencode_device_flow_and_refresh_and_models(gwmod, monkeypatch):
+    """OpenCode Console has no /oauth/authorize (404): device login at {console}/auth/device/code
+    with client_id=opencode-cli, poll {console}/auth/device/token, models at /inference/v1/models."""
+    assert gwmod.PROVIDERS["opencode"]["client_id"] == "opencode-cli"
+    assert gwmod.PROVIDERS["opencode"]["device_flow"] is True
+    assert gwmod.PROVIDERS["opencode"]["models_url"] == "https://opencode.ai/inference/v1/models"
+    _fake_client(monkeypatch, gwmod,
+                 post_map={
+                     "console/auth/device/code": [FakeResp({
+                         "device_code": "oc-dev-1", "user_code": "PBKF-MLQC",
+                         "verification_uri": "/console/device",
+                         "verification_uri_complete": "/console/device?user_code=PBKF-MLQC&client_id=opencode-cli",
+                         "expires_in": 600, "interval": 5})],
+                     "console/auth/device/token": [
+                         FakeResp({"error": "authorization_pending"}, 400),
+                         FakeResp({"access_token": "oc-at-1", "refresh_token": "oc-rt-1",
+                                   "expires_in": 3600, "org_id": "org-1"}),
+                         FakeResp({"access_token": "oc-at-2", "refresh_token": "oc-rt-2", "expires_in": 3600}),
+                     ],
+                 },
+                 get_map={
+                     "console/api/user": [FakeResp({"id": "user-9", "email": "oc@example.com"})],
+                     "console/api/orgs": [FakeResp([{"id": "org-1", "name": "Acme"}])],
+                     "inference/v1/models": [FakeResp({"object": "list", "data": [{"id": "big-pickle"}, {"id": "gpt-5.6-sol"}]})],
+                 })
+    verify_url, user_code = await gwmod.start_opencode_device(71)
+    # relative verification_uri_complete is absolutized against the console server
+    assert verify_url == "https://opencode.ai/console/device?user_code=PBKF-MLQC&client_id=opencode-cli"
+    assert user_code == "PBKF-MLQC"
+    sent = [d for _u, d in gwmod._seen_data if isinstance(d, dict)]
+    assert sent[0] == {"client_id": "opencode-cli", "supports_org_scope": True}
+    assert (await gwmod.poll_opencode_device(71)).get("pending") is True
+    tok = await gwmod.poll_opencode_device(71)
+    assert tok["access_token"] == "oc-at-1" and tok["refresh_token"] == "oc-rt-1"
+    assert tok["account_id"] == "user-9" and tok["org_id"] == "org-1" and tok["org_name"] == "Acme"
+    assert gwmod.get_default_provider(71) == "opencode"
+    assert not (gwmod.DATA_DIR / "opencode_device_71.json").exists()
+    # models list comes from the public inference endpoint shape {data:[{id}]}
+    assert await gwmod.list_models_for_provider(71, "opencode") == ["big-pickle", "gpt-5.6-sol"]
+    # expiry -> refresh posts the refresh grant to the same console token endpoint
+    all_toks = gwmod._load_all()
+    all_toks["71:opencode"]["expires_at"] = time.time() - 10
+    gwmod._save_all(all_toks)
+    refreshed = await gwmod.get_valid_token(71, "opencode")
+    assert refreshed["access_token"] == "oc-at-2" and refreshed["refresh_token"] == "oc-rt-2"
+    assert refreshed["org_id"] == "org-1"
 
 
 # --------------------------------------------------------------------------- Telegram handlers
@@ -345,6 +436,49 @@ async def test_telegram_codex_done_shows_waiting(tgmod, gwmod, monkeypatch):
         captured.update(text=text, **kw)
 
     q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=66), data="oauth_codex_done")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "Still waiting" in captured["text"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_opencode_button_starts_device_login(tgmod, gwmod, monkeypatch):
+    """Opencode in /login must start the Console DEVICE flow, never the generic browser
+    flow to opencode.ai/oauth/authorize (404 in the browser)."""
+    async def fake_start(user_id):
+        return ("https://opencode.ai/console/device?user_code=PBKF-MLQC&client_id=opencode-cli", "PBKF-MLQC")
+
+    monkeypatch.setattr(gwmod, "start_opencode_device", fake_start)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=67), data="oauth_login:opencode")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "PBKF-MLQC" in captured["text"]
+    buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
+    assert any(b.url and "opencode.ai/console/device" in b.url for b in buttons)
+    assert "oauth_opencode_done" in [b.callback_data for b in buttons if b.callback_data]
+
+
+@pytest.mark.asyncio
+async def test_telegram_opencode_done_shows_waiting(tgmod, gwmod, monkeypatch):
+    async def fake_poll(user_id):
+        return {"pending": True, "interval": 5}
+
+    monkeypatch.setattr(gwmod, "poll_opencode_device", fake_poll)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=67), data="oauth_opencode_done")
     await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
     assert "Still waiting" in captured["text"]
 

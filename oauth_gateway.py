@@ -8,7 +8,7 @@ import base64
 import asyncio
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode, parse_qs, urlparse
+from urllib.parse import urlencode, parse_qs, urlparse, urljoin
 import httpx
 
 try:  # optional at import time: without cryptography the bot still runs (tokens kept as plain JSON + a loud warning)
@@ -158,7 +158,14 @@ async def _save_neon(all_tokens):
 CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
 CODEX_CLIENT_ID_TYPO = "app_EMoamEEZ73f0CKXaXp7hrann"  # uppercase-K misspelling: dead client, never use
-COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"        # VS Code GitHub Copilot app (device flow, no secret needed)
+# GitHub Copilot DEVICE flow client: OpenCode's Copilot client (opencode/packages/core/src/plugin/provider/
+# github-copilot.ts, clientID). Live-probed: POST /login/device/code with this id -> 200 + device_code, while
+# the VS Code app id below returns 404 Not Found (that app has no device flow) — that 404 was the login error.
+COPILOT_CLIENT_ID_DEFAULT = "Ov23li8tweQw6odWQebz"
+COPILOT_CLIENT_ID_DEAD = "Iv1.b507a08c87ec62998a0"        # VS Code Copilot app: device endpoint 404s for it, never use
+# OpenCode Console DEVICE flow (opencode provider/opencode.ts): server https://opencode.ai/console, client below.
+OPENCODE_CONSOLE_CLIENT_ID = "opencode-cli"
+OPENCODE_CONSOLE_SERVER_DEFAULT = "https://opencode.ai/console"
 
 
 # NEW 'Sign in with ChatGPT' dynamic-registration flow (current OpenCode): first sign-in presents
@@ -184,6 +191,21 @@ def _codex_client_id():
         return CODEX_CLIENT_ID_DEFAULT
     return env or CODEX_CLIENT_ID_DEFAULT
 
+def _copilot_client_id():
+    env = (os.getenv("GITHUB_CLIENT_ID", "") or "").strip()
+    if env == COPILOT_CLIENT_ID_DEAD:
+        print("OAuth WARNING: GITHUB_CLIENT_ID is the VS Code Copilot app (its device endpoint 404s); "
+              f"using the built-in OpenCode Copilot client {COPILOT_CLIENT_ID_DEFAULT} instead — "
+              "delete that env var unless it is your OWN OAuth app id.")
+        return COPILOT_CLIENT_ID_DEFAULT
+    return env or COPILOT_CLIENT_ID_DEFAULT
+
+def _opencode_console_server():
+    return (os.getenv("OPENCODE_CONSOLE_SERVER", "") or OPENCODE_CONSOLE_SERVER_DEFAULT).strip().rstrip("/")
+
+def _opencode_client_id():
+    return (os.getenv("OPENCODE_CLIENT_ID", "") or "").strip() or OPENCODE_CONSOLE_CLIENT_ID
+
 PROVIDERS = {
     "codex": {
         "name": "Codex (ChatGPT)",
@@ -199,13 +221,16 @@ PROVIDERS = {
     "github": {
         # GitHub Copilot via DEVICE flow with the built-in client id — no GITHUB_CLIENT_ID/SECRET in .env.
         # (The old custom-OAuth-app + models.github.ai route needed both env vars AND a PAT-shaped token.)
+        # own_app = BOTH env vars set explicitly: only then is the browser flow to our public callback
+        # correct (that registration is the user's own). Secret alone (or id alone) must not hijack login.
         "name": "GitHub Copilot",
         "emoji": "🐙",
         "auth_url": "https://github.com/login/device",
         "token_url": "https://github.com/login/oauth/access_token",
         "device_url": "https://github.com/login/device/code",
-        "client_id": os.getenv("GITHUB_CLIENT_ID", "") or COPILOT_CLIENT_ID_DEFAULT,
+        "client_id": _copilot_client_id(),
         "client_secret": os.getenv("GITHUB_CLIENT_SECRET", ""),   # only used if you override with your OWN OAuth app
+        "own_app": bool((os.getenv("GITHUB_CLIENT_ID", "") or "").strip() and (os.getenv("GITHUB_CLIENT_SECRET", "") or "").strip()),
         "scope": "read:user",
         "api_base": "https://api.githubcopilot.com",
         "models_url": "https://api.githubcopilot.com/models",
@@ -249,16 +274,22 @@ PROVIDERS = {
         "use_pkce": True,
     },
     "opencode": {
-        "name": "Opencode Console",
+        # OpenCode Console via DEVICE flow (opencode provider/opencode.ts): there is NO
+        # opencode.ai/oauth/authorize endpoint (404) and no static OAuth app — sign-in is
+        # POST {console}/auth/device/code with client_id=opencode-cli, poll {console}/auth/device/token.
+        # Models/inference live under /inference/..., not /api/v1/... (also 404).
+        "name": "OpenCode Console",
         "emoji": "🖥️",
-        "auth_url": os.getenv("OPENCODE_AUTH_URL", "https://opencode.ai/oauth/authorize"),
-        "token_url": os.getenv("OPENCODE_TOKEN_URL", "https://opencode.ai/oauth/token"),
-        "client_id": os.getenv("OPENCODE_CLIENT_ID", ""),
-        "client_secret": os.getenv("OPENCODE_CLIENT_SECRET", ""),
-        "scope": "openid profile email offline_access",
-        "api_base": os.getenv("OPENCODE_API_BASE", "https://opencode.ai/api/v1"),
-        "models_url": os.getenv("OPENCODE_MODELS_URL", "https://opencode.ai/api/v1/models"),
-        "use_pkce": True,
+        "auth_url": _opencode_console_server() + "/device",   # unused (device_flow); verification URL comes from the device response
+        "token_url": _opencode_console_server() + "/auth/device/token",
+        "device_url": _opencode_console_server() + "/auth/device/code",
+        "client_id": _opencode_client_id(),
+        "client_secret": "",
+        "scope": "",
+        "api_base": os.getenv("OPENCODE_API_BASE", "https://opencode.ai/inference/openai/v1"),
+        "models_url": os.getenv("OPENCODE_MODELS_URL", "https://opencode.ai/inference/v1/models"),
+        "use_pkce": False,
+        "device_flow": True,
     },
 }
 
@@ -288,13 +319,13 @@ def _pkce():
 
 def start_login(user_id, provider, redirect_uri):
     cfg = PROVIDERS[provider]
-    if cfg.get("device_flow") and not (provider == "github" and cfg.get("client_secret")):
-        # Default GitHub = Copilot device flow (built-in client id, no redirect). ONLY when the user
-        # configured their OWN GitHub OAuth app (GITHUB_CLIENT_ID + GITHUB_CLIENT_SECRET in .env) does
-        # GitHub use the public domain callback below — that registration is theirs, so the domain is
-        # correct there. Codex is the opposite: its app is registered ONLY for localhost:1455 (forced
+    if cfg.get("device_flow") and not (provider == "github" and cfg.get("own_app")):
+        # Default GitHub/OpenCode = DEVICE flow (built-in client id, no redirect). ONLY when the user
+        # configured their OWN GitHub OAuth app (GITHUB_CLIENT_ID + GITHUB_CLIENT_SECRET both in .env)
+        # does GitHub use the public domain callback below — that registration is theirs, so the domain
+        # is correct there. Codex is the opposite: its app is registered ONLY for localhost:1455 (forced
         # just below), and a public-domain redirect is exactly what invalid_authorize_client means.
-        raise RuntimeError("This provider uses device login (start_github_device), not a browser redirect")
+        raise RuntimeError("This provider uses device login (start_github_device/start_opencode_device), not a browser redirect")
     if provider == "codex":
         # The Codex client is registered ONLY for the localhost loopback redirect; sending the bot's
         # public domain here is exactly what produces invalid_authorize_client in the browser.
@@ -492,6 +523,32 @@ async def refresh_token(user_id, provider):
         all_tokens[f"{user_id}:{provider}"] = tok
         _save_all(all_tokens)
         return tok
+    if provider == "opencode" and tok.get("refresh_token"):
+        # OpenCode Console refresh: JSON grant to the device token endpoint (opencode.ts refresh()).
+        server = tok.get("console_server") or _opencode_console_server()
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(f"{server}/auth/device/token", json={
+                "grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+                "client_id": tok.get("client_id") or _opencode_client_id(),
+            }, headers={"Accept": "application/json", "Content-Type": "application/json"})
+            try:
+                d = r.json()
+            except Exception:
+                return None
+        if not d.get("access_token"):
+            return None
+        tok["access_token"] = d["access_token"]
+        tok["refresh_token"] = d.get("refresh_token", tok["refresh_token"])
+        tok["expires_at"] = time.time() + int(d.get("expires_in", 3600))
+        if d.get("org_id") and d["org_id"] != tok.get("org_id"):
+            tok["org_id"] = d["org_id"]
+            tok.pop("org_name", None)   # name for the new org is unknown; /api/orgs refetch happens at login
+        tok["updated"] = time.time()
+        all_tokens[f"{user_id}:{provider}"] = tok
+        _save_all(all_tokens)
+        return tok
+    if provider == "github" and tok.get("direct"):
+        return tok   # direct GitHub-token mode (OpenCode current): access token IS the long-lived GitHub token
     if provider == "github" and tok.get("github_token"):
         # Copilot tokens last ~30 min; mint a fresh one from the long-lived GitHub token.
         fresh = await _exchange_copilot_token(tok["github_token"])
@@ -556,6 +613,14 @@ async def list_models_for_provider(user_id, provider):
         if tok.get("account_id"):
             headers["ChatGPT-Account-Id"] = tok["account_id"]
         headers["originator"] = "codex_cli_rs"
+    if provider == "opencode" and tok.get("org_id"):
+        headers["x-org-id"] = tok["org_id"]   # ConsoleAccess.headers in OpenCode: member token scoped by org
+    if provider == "github":
+        # Direct mode: account-specific endpoint from copilot_internal/user (OpenCode current);
+        # legacy mode: the classic api.githubcopilot.com host stored in cfg.
+        if tok.get("api_base"):
+            models_url = tok["api_base"].rstrip("/") + "/models"
+        headers["X-GitHub-Api-Version"] = "2026-08-01" if tok.get("direct") else "2025-04-01"
     async with httpx.AsyncClient(timeout=30) as c:
         try:
             r = await c.get(models_url, headers=headers)
@@ -826,13 +891,41 @@ async def start_github_device(user_id):
         except Exception:
             d = {k: v[0] for k, v in parse_qs(r.text).items()}
     if not isinstance(d, dict) or not d.get("device_code"):
-        raise RuntimeError(f"GitHub device login could not start: {d}")
+        raise RuntimeError(f"GitHub device login could not start (HTTP {r.status_code}): {d}")
     (DATA_DIR / f"github_{user_id}.json").write_text(json.dumps({
         "device_code": d["device_code"], "user_code": d.get("user_code", ""),
         "interval": float(d.get("interval") or 5), "created": time.time(),
         "expires_at": time.time() + float(d.get("expires_in") or 900),
     }))
     return d.get("verification_uri") or "https://github.com/login/device", d.get("user_code", "")
+
+
+async def _copilot_user(github_token):
+    """Current OpenCode method: GET copilot_internal/user with the GitHub token itself returns
+    {chat_enabled, endpoints:{api}} — the account's Copilot API endpoint. None on any failure."""
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.get("https://api.github.com/copilot_internal/user", headers={
+                "Authorization": f"Bearer {github_token}", "Accept": "application/json",
+                "X-GitHub-Api-Version": "2025-04-01",
+            })
+            if r.status_code != 200:
+                return None
+            d = r.json()
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _copilot_entitlement_error(user):
+    """Mirror OpenCode copilotEntitlementError: explicit chat_enabled=False is the only denial signal."""
+    if not isinstance(user, dict) or user.get("chat_enabled") is not False:
+        return None
+    if user.get("can_signup_for_limited"):
+        return ("This GitHub account is not signed up for GitHub Copilot. Sign up for Copilot Free at "
+                "https://github.com/features/copilot/plans and connect again.")
+    return ("This GitHub account does not have GitHub Copilot access. It needs an active Copilot "
+            "subscription or a seat assigned by an organization.")
 
 
 async def poll_github_device(user_id):
@@ -865,23 +958,171 @@ async def poll_github_device(user_id):
         raise RuntimeError(f"GitHub device login failed: {d}")
     github_token = d["access_token"]
     copilot = await _exchange_copilot_token(github_token)
-    if not copilot:
-        raise RuntimeError("GitHub approved, but the Copilot token exchange failed (is Copilot enabled on this account?)")
+    if copilot:
+        token_data = {
+            "provider": "github",
+            "access_token": copilot["token"],            # what api.githubcopilot.com actually accepts
+            "github_token": github_token,                # long-lived; re-exchanged on expiry (refresh_token)
+            "refresh_token": None,
+            "token_type": "Bearer",
+            "expires_at": float(copilot.get("expires_at") or time.time() + 1800),
+            "scope": d.get("scope", ""),
+            "id_token": None,
+            "user_id": user_id,
+            "updated": time.time(),
+        }
+    else:
+        # Fallback (current OpenCode): skip the v2 exchange and use the GitHub token directly
+        # against the account endpoint from copilot_internal/user.
+        user = await _copilot_user(github_token)
+        denied = _copilot_entitlement_error(user)
+        if denied:
+            raise RuntimeError(denied)
+        if not user:
+            raise RuntimeError("GitHub approved, but the Copilot token exchange failed and the Copilot "
+                               "user lookup failed (is Copilot enabled on this account?)")
+        endpoint = ((user.get("endpoints") or {}).get("api") or PROVIDERS["github"]["api_base"]).rstrip("/")
+        token_data = {
+            "provider": "github",
+            "direct": True,
+            "access_token": github_token,                # long-lived GitHub token, used directly (OpenCode current)
+            "github_token": github_token,
+            "api_base": endpoint,
+            "refresh_token": None,
+            "token_type": "Bearer",
+            "expires_at": 0,                              # device-flow GitHub tokens do not expire here
+            "scope": d.get("scope", ""),
+            "id_token": None,
+            "user_id": user_id,
+            "updated": time.time(),
+        }
+    all_tokens = _load_all()
+    all_tokens[f"{user_id}:github"] = token_data
+    all_tokens[f"{user_id}:default"] = "github"
+    _save_all(all_tokens)
+    f.unlink(missing_ok=True)
+    return token_data
+
+
+# ---------------------------------------------------------------- OpenCode Console device flow
+# Mirrors opencode/packages/core/src/plugin/provider/opencode.ts (oauth()):
+#   POST {console}/auth/device/code  {client_id:"opencode-cli", supports_org_scope:true}
+#     -> {device_code, user_code, verification_uri_complete (relative!), expires_in, interval}
+#   POST {console}/auth/device/token {grant_type:device_code urn, device_code, client_id}
+#     -> {access_token, refresh_token, expires_in, org_id?} or {error: authorization_pending|slow_down|...}
+#   GET  {console}/api/user, GET {console}/api/orgs  (Bearer) -> account + workspace org
+# Refresh posts {grant_type:"refresh_token", refresh_token, client_id} to the same token endpoint.
+def _opencode_headers():
+    return {"Accept": "application/json", "Content-Type": "application/json",
+            "User-Agent": "bitunix-ai-agent (OpenCode Console device login)"}
+
+
+def _opencode_device_interval(raw) -> float:
+    try:
+        return max(1.0, float(str(raw or 5)))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+async def start_opencode_device(user_id):
+    """Returns (verification_url, user_code). verification_uri_complete is relative
+    (/console/device?user_code=...) — absolutize it against the console server like OpenCode does."""
+    server = _opencode_console_server()
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(f"{server}/auth/device/code", json={
+            "client_id": _opencode_client_id(), "supports_org_scope": True,
+        }, headers=_opencode_headers())
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if r.status_code != 200 or not isinstance(d, dict) or not d.get("device_code"):
+        raise RuntimeError(f"OpenCode device login could not start (HTTP {r.status_code}): {str(d or r.text)[:220]}")
+    (DATA_DIR / f"opencode_device_{user_id}.json").write_text(json.dumps({
+        "device_code": d["device_code"], "user_code": d.get("user_code", ""),
+        "interval": _opencode_device_interval(d.get("interval")), "created": time.time(),
+        "expires_at": time.time() + float(d.get("expires_in") or 600),
+        "server": server,
+    }))
+    verification = d.get("verification_uri_complete") or d.get("verification_uri") or "/console/device"
+    return urljoin(server + "/", verification), (d.get("user_code") or "")
+
+
+async def _opencode_fetch_identity(server, access_token):
+    """Best-effort (user, org) like OpenCode credential(): org = token org_id match, else first by name."""
+    user, orgs = {}, []
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            h = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
+            ru = await c.get(f"{server}/api/user", headers=h)
+            if ru.status_code == 200 and isinstance(ru.json(), dict):
+                user = ru.json()
+            ro = await c.get(f"{server}/api/orgs", headers=h)
+            if ro.status_code == 200 and isinstance(ro.json(), list):
+                orgs = ro.json()
+    except Exception:
+        pass
+    return user, orgs
+
+
+async def poll_opencode_device(user_id):
+    """One poll attempt: {'pending': True} while waiting, token_data when approved, raises when expired/denied."""
+    f = DATA_DIR / f"opencode_device_{user_id}.json"
+    if not f.exists():
+        raise RuntimeError("No OpenCode device login started — tap OpenCode in /login first")
+    saved = json.loads(f.read_text())
+    if saved.get("expires_at") and saved["expires_at"] < time.time():
+        f.unlink(missing_ok=True)
+        raise RuntimeError("OpenCode device code expired — tap OpenCode in /login again")
+    server = saved.get("server") or _opencode_console_server()
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(f"{server}/auth/device/token", json={
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": saved["device_code"], "client_id": _opencode_client_id(),
+        }, headers=_opencode_headers())
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if not isinstance(d, dict) or not d.get("access_token"):
+        err = str((d or {}).get("error") or "")
+        if err == "authorization_pending":
+            return {"pending": True, "interval": _opencode_device_interval(saved.get("interval"))}
+        if err == "slow_down":
+            return {"pending": True, "interval": _opencode_device_interval(saved.get("interval")) + 5}
+        f.unlink(missing_ok=True)
+        if err in ("invalid_grant", "expired_token", "access_denied"):
+            raise RuntimeError("OpenCode device login expired or was denied — tap OpenCode in /login again")
+        raise RuntimeError(f"OpenCode device login failed (HTTP {r.status_code}): {str(d or r.text)[:220]}")
+    user, orgs = await _opencode_fetch_identity(server, d["access_token"])
+    org = None
+    if d.get("org_id"):
+        org = next((o for o in orgs if isinstance(o, dict) and o.get("id") == d["org_id"]), None)
+        if not org:
+            raise RuntimeError(f"OpenCode organization not found: {d['org_id']}")
+    elif orgs:
+        org = sorted((o for o in orgs if isinstance(o, dict)),
+                     key=lambda o: (str(o.get("name") or ""), str(o.get("id") or "")))[0]
     token_data = {
-        "provider": "github",
-        "access_token": copilot["token"],            # what api.githubcopilot.com actually accepts
-        "github_token": github_token,                # long-lived; re-exchanged on expiry (refresh_token)
-        "refresh_token": None,
+        "provider": "opencode",
+        "access_token": d["access_token"],
+        "refresh_token": d.get("refresh_token"),
         "token_type": "Bearer",
-        "expires_at": float(copilot.get("expires_at") or time.time() + 1800),
+        "expires_at": time.time() + int(d.get("expires_in", 3600)),
         "scope": d.get("scope", ""),
         "id_token": None,
+        "account_id": str(user.get("id") or ""),
+        "email": user.get("email") or "",
+        "org_id": (org or {}).get("id") or d.get("org_id") or "",
+        "org_name": (org or {}).get("name") or "",
+        "client_id": _opencode_client_id(),
+        "console_server": server,
         "user_id": user_id,
         "updated": time.time(),
     }
     all_tokens = _load_all()
-    all_tokens[f"{user_id}:github"] = token_data
-    all_tokens[f"{user_id}:default"] = "github"
+    all_tokens[f"{user_id}:opencode"] = token_data
+    all_tokens[f"{user_id}:default"] = "opencode"
     _save_all(all_tokens)
     f.unlink(missing_ok=True)
     return token_data

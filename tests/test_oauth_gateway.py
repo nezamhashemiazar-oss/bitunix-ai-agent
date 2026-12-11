@@ -127,6 +127,10 @@ def test_builtin_oauth_clients_need_no_env(monkeypatch):
     assert oauth_mod.codex_client_id() == oauth_mod.CODEX_CLIENT_ID_DEFAULT   # stale env value ignored
     monkeypatch.setenv("CODEX_CLIENT_ID", oauth_mod.CODEX_CLIENT_ID_TYPO)
     assert oauth_mod.codex_client_id() == oauth_mod.CODEX_CLIENT_ID_DEFAULT   # uppercase-K typo ignored too
+    # Copilot device client is OpenCode's (live: /login/device/code -> 200); the VS Code app id 404s there.
+    assert oauth_mod.COPILOT_CLIENT_ID_DEFAULT == "Ov23li8tweQw6odWQebz"
+    monkeypatch.setenv("GITHUB_COPILOT_CLIENT_ID", oauth_mod.COPILOT_CLIENT_ID_DEAD)
+    assert oauth_mod.copilot_client_id() == oauth_mod.COPILOT_CLIENT_ID_DEFAULT   # dead VS Code id ignored
     assert oauth_mod.normalize_provider("GitHub_Copilot") == "copilot"
 
 
@@ -300,6 +304,43 @@ async def test_oauth_login_copilot_device_flow_from_chat(monkeypatch):
         assert a.llm.provider == "copilot"
         assert await a.llm._auth_headers() == {"X-GitHub-Api-Version": "2025-04-01", "x-initiator": "user",
                                                "Authorization": "Bearer cop-token-1"}
+    finally:
+        await a.stop()
+
+
+@pytest.mark.asyncio
+async def test_oauth_login_copilot_direct_fallback_from_chat(monkeypatch):
+    """If the v2 exchange yields no token, fall back to current OpenCode method: use the GitHub
+    token directly with the account endpoint from copilot_internal/user."""
+    seen_clients = []
+
+    async def fake_post_form(url, data, headers=None):
+        seen_clients.append(data.get("client_id"))
+        if "device/code" in url:
+            return {"device_code": "dev-9", "user_code": "ZZZZ-9", "verification_uri": "https://github.com/login/device",
+                    "interval": 5, "expires_in": 900}
+        return {"access_token": "gh-token-9"}
+
+    async def fake_get_json(url, headers=None):
+        if "copilot_internal/v2/token" in url:
+            return {}   # exchange yields nothing (e.g. endpoint changed) -> direct fallback
+        assert "copilot_internal/user" in url
+        assert headers["Authorization"] == "Bearer gh-token-9"
+        return {"chat_enabled": True, "endpoints": {"api": "https://api.githubcopilot.com"}}
+
+    monkeypatch.setattr(oauth_mod, "_post_form", fake_post_form)
+    monkeypatch.setattr(oauth_mod, "_get_json", fake_get_json)
+    a = _agent()
+    try:
+        await a._local_command("oauth login copilot")
+        reply = await a._local_command("oauth copilot done")
+        assert "Brain connected: copilot" in reply
+        assert seen_clients and all(c == "Ov23li8tweQw6odWQebz" for c in seen_clients)
+        conn = a.oauth.latest("copilot")
+        assert conn["access_token"] == "gh-token-9"
+        extra = json.loads(conn["extra"])
+        assert extra["direct_github_token"] is True and extra["github_token"] == "gh-token-9"
+        assert await a.oauth.fresh_token(conn) == "gh-token-9"   # direct token returned as-is, no re-exchange
     finally:
         await a.stop()
 
