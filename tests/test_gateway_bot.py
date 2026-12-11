@@ -362,7 +362,7 @@ async def test_opencode_device_flow_and_refresh_and_models(gwmod, monkeypatch):
 
 # --------------------------------------------------------------------------- Kilo device flow + unavailable providers
 
-def test_kilo_cimd_document_shape(gwmod):
+def test_kilo_cimd_document_shape(gwmod, monkeypatch):
     """Kilo fetches client_id as a JSON metadata document: it must name itself exactly, declare the
     device grant, and carry no secret. Served at /oauth/client.json by main.py."""
     doc = gwmod.kilo_client_metadata()
@@ -379,6 +379,9 @@ def test_kilo_cimd_document_shape(gwmod):
     assert gwmod.PROVIDERS["kilo"]["device_url"] == "https://uts.kiloapps.io/device_authorization"
     assert gwmod.PROVIDERS["kilo"]["models_url"] == "https://ai-gateway.kilo.ai/api/v1/models"
     assert gwmod.PROVIDERS["kilo"].get("device_flow") is True
+    # Railway's OAUTH_REDIRECT_URI is schemeless — the CIMD must still come out https://
+    monkeypatch.setenv("OAUTH_REDIRECT_URI", "trad.example.com/oauth/callback")
+    assert gwmod.kilo_client_metadata()["client_id"] == "https://trad.example.com/oauth/client.json"
 
 
 @pytest.mark.asyncio

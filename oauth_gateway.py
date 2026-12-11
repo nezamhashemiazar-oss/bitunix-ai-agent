@@ -217,10 +217,14 @@ PUBLIC_BASE_DEFAULT = "https://trad.jrockmachine.dpdns.org"
 
 
 def _public_base_url():
-    """This bot's public origin (for the Kilo CIMD document + callback), from OAUTH_REDIRECT_URI."""
+    """This bot's public origin (for the Kilo CIMD document + callback), from OAUTH_REDIRECT_URI.
+    Real Railway env here is schemeless ('trad.…/oauth/callback') — Kilo requires the CIMD
+    client_id to be an https:// URL, so normalize a missing scheme instead of serving garbage."""
     uri = (os.getenv("OAUTH_REDIRECT_URI", "") or "").strip().rstrip("/")
     if uri.endswith("/oauth/callback"):
-        uri = uri[: -len("/oauth/callback")]
+        uri = uri[: -len("/oauth/callback")].rstrip("/")
+    if uri and not uri.startswith(("http://", "https://")):
+        uri = "https://" + uri
     return uri or PUBLIC_BASE_DEFAULT
 
 
