@@ -469,7 +469,8 @@ async def refresh_token(user_id, provider):
             r = await c.post(CODEX_DYNAMIC_TOKEN_URL, data={
                 "grant_type": "refresh_token", "client_id": tok["client_id"],
                 "refresh_token": tok["refresh_token"], "resource": CODEX_DYNAMIC_RESOURCE,
-            }, headers={"Accept": "application/json"})
+            }, headers={"Accept": "application/json", "User-Agent": "codex_cli_rs/0.0.0 (Linux; x86_64)",
+                        "originator": "codex_cli_rs"})
             try:
                 d = r.json()
             except Exception:
@@ -507,7 +508,8 @@ async def refresh_token(user_id, provider):
     if cfg.get("client_secret"):
         data["client_secret"] = cfg["client_secret"]
     async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(cfg["token_url"], data=data, headers={"Accept": "application/json"})
+        r = await c.post(cfg["token_url"], data=data, headers={"Accept": "application/json",
+                        "User-Agent": "codex_cli_rs/0.0.0 (Linux; x86_64)", "originator": "codex_cli_rs"})
         try:
             d = r.json()
         except Exception:
@@ -616,13 +618,18 @@ async def _exchange_code_for_tokens(user_id, code, verifier, redirect_uri, clien
         r = await c.post(
             token_url or PROVIDERS["codex"]["token_url"],
             data=data,
-            headers={"Accept": "application/json"},
+            # Muse/OpenCode send a structured product UA (+ originator); the default
+            # python-httpx UA gets the exchange rejected as invalid_grant by the accounts endpoint.
+            headers={"Accept": "application/json", "User-Agent": "codex_cli_rs/0.0.0 (Linux; x86_64)",
+                     "originator": "codex_cli_rs"},
         )
         try:
             d = r.json()
         except Exception:
             raise RuntimeError(f"Codex exchange failed: HTTP {r.status_code} {r.text[:200]}")
         if "error" in d:
+            print(f"Codex token exchange rejected: HTTP {r.status_code} error={d.get('error')} "
+                  f"url={token_url or PROVIDERS['codex']['token_url']}")
             raise RuntimeError(f"Codex exchange failed: {d}")
     token_data = {
         "provider": "codex",

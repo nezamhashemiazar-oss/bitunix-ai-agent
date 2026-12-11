@@ -367,7 +367,10 @@ async def start_codex_login(store: ConnectionStore) -> dict:
 
 async def _codex_token_exchange(store: ConnectionStore, data: dict, existing: dict | None = None,
                                 token_url: str = CODEX_TOKEN_URL) -> dict:
-    resp = await _post_form(token_url, data)
+    # Structured product UA + originator (like Muse/OpenCode): the accounts token endpoint
+    # rejects the default python-httpx UA with invalid_grant.
+    resp = await _post_form(token_url, data, headers={"User-Agent": "codex_cli_rs/0.0.0 (Linux; x86_64)",
+                                                       "originator": "codex_cli_rs"})
     if not isinstance(resp, dict) or resp.get("error") or not resp.get("access_token"):
         err = (resp or {}).get("error_description") or (resp or {}).get("error") or resp
         raise RuntimeError(f"Codex OAuth failed: {str(err)[:300]}")

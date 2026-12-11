@@ -59,6 +59,7 @@ def _fake_client(monkeypatch, gw, post_map=None, get_map=None):
             return False
 
         async def post(self, url, data=None, headers=None, **kw):
+            gw.__dict__.setdefault("_seen_headers", []).append((url, headers or {}))
             return take(post_map, url)
 
         async def get(self, url, headers=None):
@@ -168,6 +169,8 @@ async def test_codex_dynamic_flow_and_refresh(gwmod, monkeypatch):
     pasted = f"http://localhost:1455/auth/callback?code=zz&state={state}&client_id=issued-41"
     tok = await gwmod.exchange_codex_paste(41, pasted)
     assert tok["flow"] == "dynamic" and tok["client_id"] == "issued-41" and tok["account_id"] == "acc-dyn1"
+    token_headers = [h for u, h in gwmod._seen_headers if "api/accounts/oauth/token" in u]
+    assert token_headers and token_headers[0].get("User-Agent", "").startswith("codex_cli_rs")
     assert gwmod.get_default_provider(41) == "codex"
     # expiry -> refresh uses the ISSUED client id at the accounts token endpoint
     all_toks = gwmod._load_all()

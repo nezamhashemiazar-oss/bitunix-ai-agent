@@ -229,6 +229,7 @@ async def test_oauth_login_codex_dynamic_from_chat(monkeypatch):
 
     async def fake_post_form(url, data, headers=None):
         assert url == oauth_mod.CODEX_DYNAMIC_TOKEN_URL, url
+        assert (headers or {}).get("User-Agent", "").startswith("codex_cli_rs")  # not python-httpx UA
         assert data["client_id"] == "issued-9" and data["resource"] == oauth_mod.CODEX_DYNAMIC_RESOURCE
         assert data["redirect_uri"] == oauth_mod.CODEX_DYNAMIC_REDIRECT_URI and data["code"] == "zz"
         return {"access_token": access, "refresh_token": "rt-dyn", "expires_in": 3600}
