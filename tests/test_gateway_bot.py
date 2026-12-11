@@ -79,7 +79,7 @@ def _jwt(payload):
 def test_codex_client_id_is_the_real_muse_one(gwmod, monkeypatch):
     # Current Muse/OpenCode client (openai/codex source + OpenCode v2.5.1 binary; live authorize -> 302).
     # The retired ...hrengo client fails with invalid_authorize_client.
-    assert gwmod.PROVIDERS["codex"]["client_id"] == "app_EMoamEEZ73f0CKXaXp7hrann"
+    assert gwmod.PROVIDERS["codex"]["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrann"
     assert gwmod.PROVIDERS["github"]["client_id"]     # built in: no GITHUB_CLIENT_ID in .env needed
     assert gwmod.PROVIDERS["github"].get("device_flow") is True
     with pytest.raises(RuntimeError, match="device"):
@@ -104,7 +104,7 @@ async def test_codex_authorize_url_matches_muse_opencode_params(gwmod):
     from urllib.parse import parse_qs, urlparse
     url = await gwmod.start_codex_manual(5)
     q = parse_qs(urlparse(url).query)
-    assert q["client_id"][0] == "app_EMoamEEZ73f0CKXaXp7hrann"
+    assert q["client_id"][0] == "app_EMoamEEZ73f0CkXaXp7hrann"
     assert q["redirect_uri"][0] == "http://localhost:1455/auth/callback"
     assert q["codex_cli_simplified_flow"][0] == "true" and q["originator"][0] == "codex_cli_rs"
     assert "audience" not in q

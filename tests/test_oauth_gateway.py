@@ -117,7 +117,7 @@ def test_builtin_oauth_clients_need_no_env(monkeypatch):
     assert oauth_mod.copilot_client_id() == oauth_mod.COPILOT_CLIENT_ID_DEFAULT
     url = oauth_mod.build_codex_auth_url("state-1", "verifier-x" * 8)
     q = parse_qs(urlparse(url).query)
-    assert q["client_id"][0] == oauth_mod.CODEX_CLIENT_ID_DEFAULT == "app_EMoamEEZ73f0CKXaXp7hrann"
+    assert q["client_id"][0] == oauth_mod.CODEX_CLIENT_ID_DEFAULT == "app_EMoamEEZ73f0CkXaXp7hrann"
     assert q["redirect_uri"][0] == oauth_mod.CODEX_REDIRECT_URI
     assert q["code_challenge_method"][0] == "S256" and q["state"][0] == "state-1"
     # required by OpenAI's authorize endpoint today (missing => invalid_authorize_client in the browser)

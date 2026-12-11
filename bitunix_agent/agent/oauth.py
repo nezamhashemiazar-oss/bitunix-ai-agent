@@ -37,11 +37,12 @@ log = logging.getLogger("bitunix.oauth")
 
 # Public OAuth client ids shipped in the official open-source CLIs (Muse, VS Code Copilot).
 # These are NOT secrets — that is why a gateway can offer "login with X" without asking for a client id.
-# Codex: app_EMoamEEZ73f0CKXaXp7hrann is the CURRENT Muse/OpenCode client (verified against
-# openai/codex source and the OpenCode v2.5.1 binary; its authorize URL returns 302 to /log-in live).
+# Codex: app_EMoamEEZ73f0CkXaXp7hrann is the CURRENT Muse/OpenCode client (byte-verified against
+# openai/codex source and the OpenCode v2.5.1 binary — note lowercase 'k' in CkXa; the CKXa spelling
+# fails authorize with invalid_authorize_client, which is exactly the bug this default once had).
 # The older ...hrengo client now fails with invalid_authorize_client ("client_id and redirect_uri
 # match your app's registration") — treat it as stale if someone still has it in CODEX_CLIENT_ID.
-CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CKXaXp7hrann"
+CODEX_CLIENT_ID_DEFAULT = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_CLIENT_ID_STALE = "app_EMoamEEZ73f0CkXaXp7hrengo"
 COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"   # VS Code's GitHub Copilot OAuth app (device flow)
 
@@ -88,9 +89,11 @@ def normalize_provider(name: str | None) -> str:
 
 def codex_client_id() -> str:
     env = (os.getenv("CODEX_CLIENT_ID") or "").strip()
-    if env == CODEX_CLIENT_ID_STALE:
-        log.warning("CODEX_CLIENT_ID is the retired ...hrengo client (fails invalid_authorize_client); "
-                    "using the current built-in ...hrann instead — delete that env var.")
+    if env and env != CODEX_CLIENT_ID_DEFAULT and env.lower() in (
+            CODEX_CLIENT_ID_STALE.lower(), CODEX_CLIENT_ID_DEFAULT.lower()):
+        # retired ...hrengo client, or the current client with wrong letter casing (CKXa) — both fail authorize
+        log.warning("CODEX_CLIENT_ID is stale/wrong-case (fails invalid_authorize_client); "
+                    "using the current built-in %s instead — delete/fix that env var.", CODEX_CLIENT_ID_DEFAULT)
         return CODEX_CLIENT_ID_DEFAULT
     return env or CODEX_CLIENT_ID_DEFAULT
 
