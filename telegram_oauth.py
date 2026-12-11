@@ -204,9 +204,14 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _edit(q,
                         "**Sign in with ChatGPT**\n\n"
                         "1. Tap **🔐 Sign in with ChatGPT** and sign in\n"
-                        "2. Browser lands on a `127.0.0.1:1455/auth/callback?...` page that may not load — **that's normal**\n"
+                        "2. After sign-in (and any Continue/Allow screens) the address bar must switch to "
+                        "`127.0.0.1:1455/auth/callback?code=...` — that page may not load, **that's normal**\n"
                         "3. Copy the **FULL URL** from the address bar and send it here:\n"
-                        "`/codex <pasted-full-url>`",
+                        "`/codex <pasted-full-url>`\n\n"
+                        "⚠️ If the ChatGPT **app** or chatgpt.com home opens instead: open the sign-in link in "
+                        "**Chrome** (not the Telegram in-app browser / ChatGPT app), and if you are already "
+                        "logged into chatgpt.com there, log out first, then tap Codex here again for a fresh link. "
+                        "A computer browser works most reliably.",
                         reply_markup=kb)
             return
         if provider == "github":

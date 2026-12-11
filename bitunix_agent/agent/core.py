@@ -446,9 +446,13 @@ class Agent:
                     res = await oauth_mod.start_codex_dynamic(self.oauth)
                     return ("Codex login — open this link and sign in with ChatGPT:\n"
                             f"{res['auth_url']}\n\n"
-                            "After sign-in the browser lands on a 127.0.0.1:1455 page that may not load — that's fine: "
-                            "copy the FULL URL from the address bar (it contains code + client_id) and send it back here:\n"
+                            "After sign-in (and any Continue screens) the address bar must switch to a "
+                            "127.0.0.1:1455/auth/callback?... URL — that page may not load, that's fine: "
+                            "copy the FULL URL (it contains code + client_id) and send it back here:\n"
                             "oauth codex <pasted-url>   (valid 15 minutes)\n"
+                            "⚠️ If the ChatGPT app/home opens instead, open the link in Chrome (not Telegram's "
+                            "in-app browser / ChatGPT app); if already logged into chatgpt.com there, log out "
+                            "first and retry with a fresh 'oauth login codex'. A computer browser is most reliable.\n"
                             "(Alternatives: 'oauth login codex device' for a device code, 'oauth login codex browser' for legacy browser login)")
                 if target == "copilot":
                     res = await oauth_mod.start_copilot_login(self.oauth)
