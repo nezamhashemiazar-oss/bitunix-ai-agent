@@ -1,3 +1,4 @@
+from __future__ import annotations
 import os, json, time, secrets, hashlib, base64, asyncio
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs
