@@ -3,7 +3,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 import oauth_gateway as oauth
 
-REDIRECT_URI = os.getenv("OAUTH_REDIRECT_URI", "https://bot.yourdomain.com/oauth/callback")
+REDIRECT_URI = os.getenv("OAUTH_REDIRECT_URI", "https://trad.jrockmachine.dpdns.org/oauth/callback")
 
 GLASS_HEADER = (
     "╭─────────────────╮\n"
@@ -37,9 +37,33 @@ async def login_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if default:
         text += f"\n\n⭐ Default provider: **{oauth.PROVIDERS[default]['name']}**"
     if update.callback_query:
-        await update.callback_query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        try:
+            await update.callback_query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        except Exception:
+            await update.callback_query.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
     else:
         await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+async def codex_code_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not context.args:
+        await update.message.reply_text("Usage: /codex PASTE_CODE_HERE\n\nCopy code=... from localhost URL after login.\nExample: /codex AbC123xyz")
+        return
+    code = context.args[0].strip()
+    # If user pasted full URL, extract code=
+    if "code=" in code:
+        from urllib.parse import urlparse, parse_qs
+        try:
+            q = parse_qs(urlparse(code).query)
+            if "code" in q:
+                code = q["code"][0]
+        except Exception:
+            pass
+    try:
+        await oauth.exchange_codex_manual(user_id, code)
+        await update.message.reply_text("✅ Logged in to Codex!\n\nNow do /login -> My Models to pick GPT-5 / GPT-6 / Luna.")
+    except Exception as e:
+        await update.message.reply_text(f"❌ {e}\n\nMake sure you did /login -> Codex first, and pasted ONLY the code (not full URL).")
 
 async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -47,27 +71,10 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = q.from_user.id
     data = q.data
 
-    # --- Refresh ---
     if data == "oauth_refresh":
         await login_menu(update, context)
         return
 
-    # --- Codex Device Flow Check ---
-    if data == "oauth_codex_check":
-        try:
-            tok = await oauth.poll_codex_device(user_id)
-            if tok is None:
-                await q.answer("Still waiting... approve in browser first", show_alert=True)
-                return
-            await q.edit_message_text(
-                "✅ Logged in to **Codex**!\n\nNow tap **My Models** to pick GPT-5 / GPT-6 / Luna.",
-                parse_mode="Markdown"
-            )
-        except Exception as e:
-            await q.edit_message_text(f"❌ {e}\n\nStart again with /login")
-        return
-
-    # --- My Models ---
     if data == "oauth_models":
         default = oauth.get_default_provider(user_id)
         if not default:
@@ -88,48 +95,42 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # --- Pick Model ---
     if data.startswith("oauth_pick_model:"):
         model = data.split(":", 1)[1]
         all_tokens = oauth._load_all()
         all_tokens[f"{user_id}:default_model"] = model
         oauth._save_all(all_tokens)
-        await q.edit_message_text(
-            f"✅ Default model set to:\n`{model}`\n\nSaved in Neon - survives redeploys.",
-            parse_mode="Markdown"
-        )
+        await q.edit_message_text(f"✅ Default model set to:\n`{model}`\n\nSaved - survives redeploys.", parse_mode="Markdown")
         return
 
-    # --- Login ---
     if data.startswith("oauth_login:"):
         provider = data.split(":", 1)[1]
-
-        # CODEX ON RAILWAY: Device Flow, no redirect_uri - fixes invalid_authorize_client
+        # CODEX - Manual PKCE copy/paste, no device flow, no custom redirect
         if provider == "codex":
             try:
-                dev = await oauth.start_codex_device(user_id)
-                verify_url = dev.get("verification_uri_complete") or dev.get("verification_uri") or "https://auth.openai.com/activate"
+                url = await oauth.start_codex_manual(user_id)
                 kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton(f"🔐 Open Codex Login - Code: {dev['user_code']}", url=verify_url)],
-                    [InlineKeyboardButton("✅ I Approved - Check Login", callback_data="oauth_codex_check")],
+                    [InlineKeyboardButton("🔐 Open Codex Login", url=url)],
                     [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
                 ])
                 await q.edit_message_text(
-                    f"**Codex Login (Railway)**\n\n"
-                    f"1. Tap the button below\n"
-                    f"2. Login with ChatGPT\n"
-                    f"3. Enter code if asked: `{dev['user_code']}`\n"
-                    f"4. Come back here and tap **✅ I Approved**\n\n"
-                    f"No redirect, works on Railway + custom domain.",
+                    "**Codex Login (Railway - Copy/Paste)**\n\n"
+                    "1. Tap **🔐 Open Codex Login**\n"
+                    "2. Login with ChatGPT\n"
+                    "3. Browser will try to open `localhost:1455` and fail - **that's normal**\n"
+                    "4. Copy the `code=...` from the URL bar\n"
+                    "   Example: `http://localhost:1455/auth/callback?code=AbC123...&state=...`\n"
+                    "   Copy ONLY the part after `code=` and before `&`\n"
+                    "5. Send it here like this:\n"
+                    "`/codex AbC123...`\n\n"
+                    "Bot will exchange it and save your token.",
                     reply_markup=kb,
                     parse_mode="Markdown"
                 )
             except Exception as e:
                 await q.edit_message_text(f"❌ Codex login failed to start: {e}")
             return
-
-        # ALL OTHER PROVIDERS: normal redirect flow with your custom domain
-        # GitHub / Opencode / Kilo / Kiro / Hermes
+        # ALL OTHER PROVIDERS - normal redirect with your Railway domain
         url, state = oauth.start_login(user_id, provider, REDIRECT_URI)
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"🔐 Login with {oauth.PROVIDERS[provider]['name']}", url=url)],
@@ -144,12 +145,10 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # --- Back ---
     if data == "oauth_back":
         await login_menu(update, context)
         return
 
-    # --- Logout Menu ---
     if data == "oauth_logout_menu":
         logged = oauth.list_logged_in(user_id)
         if not logged:
@@ -164,6 +163,7 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    await q.answer()
     provider = q.data.split(":", 1)[1]
     oauth.logout(q.from_user.id, provider)
     await q.answer(f"Logged out from {provider}")
