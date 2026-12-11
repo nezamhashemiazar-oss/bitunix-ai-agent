@@ -62,7 +62,7 @@ CODEX_DEFAULT_MODEL = "gpt-5-codex"
 CODEX_DYNAMIC_AUTH_URL = "https://auth.openai.com/api/accounts/authorize"
 CODEX_DYNAMIC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 CODEX_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
-CODEX_DYNAMIC_REDIRECT_URI = "http://127.0.0.1:1455/auth/callback"
+CODEX_DYNAMIC_REDIRECT_URI = "http://localhost:1455/auth/callback"  # Codex: loopback ONLY, never the public domain
 CODEX_DYNAMIC_RESOURCE = "https://api.openai.com/v1"
 CODEX_DYNAMIC_SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 
@@ -454,7 +454,7 @@ async def complete_codex_dynamic(store: ConnectionStore, code: str | None = None
         state = state or (q.get("state") or [None])[0]
         issued_client_id = (q.get("client_id") or [""])[0]
     if not code:
-        raise ValueError("No code found. Paste the FULL http://127.0.0.1:1455/auth/callback?... URL (it also carries the issued client_id).")
+        raise ValueError("No code found. Paste the FULL http://localhost:1455/auth/callback?... URL (it also carries the issued client_id).")
     if not issued_client_id:
         raise RuntimeError("This callback has no client_id — paste the FULL redirect URL from the address bar, not just the code.")
     row = store.pop_state(state, "codex-dynamic")

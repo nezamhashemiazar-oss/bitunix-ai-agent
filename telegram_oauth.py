@@ -4,7 +4,10 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 import oauth_gateway as oauth
 
-REDIRECT_URI = os.getenv("OAUTH_REDIRECT_URI", "https://trad.jrockmachine.dpdns.org/oauth/callback")
+# Public-domain callback — for GitHub (own OAuth app) and the generic providers ONLY.
+# Codex NEVER uses this: its app is registered only for http://localhost:1455/auth/callback, and the
+# Codex branches in on_oauth_button return before the generic path that uses this constant.
+PUBLIC_CALLBACK_URI = os.getenv("OAUTH_REDIRECT_URI", "https://trad.jrockmachine.dpdns.org/oauth/callback")
 
 GLASS_HEADER = (
     "╭─────────────────╮\n"
@@ -205,7 +208,7 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "**Sign in with ChatGPT**\n\n"
                         "1. Tap **🔐 Sign in with ChatGPT** and sign in\n"
                         "2. After sign-in (and any Continue/Allow screens) the address bar must switch to "
-                        "`127.0.0.1:1455/auth/callback?code=...` — that page may not load, **that's normal**\n"
+                        "`localhost:1455/auth/callback?code=...` — that page may not load, **that's normal**\n"
                         "3. Copy the **FULL URL** from the address bar and send it here:\n"
                         "`/codex <pasted-full-url>`\n\n"
                         "⚠️ If the ChatGPT **app** or chatgpt.com home opens instead: open the sign-in link in "
@@ -215,7 +218,19 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         reply_markup=kb)
             return
         if provider == "github":
-            # Copilot DEVICE flow with the built-in public client id — no GITHUB_CLIENT_ID/SECRET in .env.
+            if oauth.PROVIDERS["github"].get("client_secret"):
+                # User's OWN GitHub OAuth app (GITHUB_CLIENT_ID/SECRET in .env): browser flow back to
+                # OUR public domain callback — that registration is theirs, so the domain is correct.
+                url, _state = oauth.start_login(user_id, provider, PUBLIC_CALLBACK_URI)
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔐 Login with GitHub", url=url)],
+                    [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+                ])
+                await q.edit_message_text(
+                    "Click below to login with **GitHub** (returns to this bot's domain callback).",
+                    reply_markup=kb, parse_mode="Markdown")
+                return
+            # Default: Copilot DEVICE flow with the built-in public client id — no GITHUB_CLIENT_ID/SECRET in .env.
             try:
                 verify_url, user_code = await oauth.start_github_device(user_id)
             except Exception as e:
@@ -233,7 +248,7 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "3. Tap **✅ I've approved it — Connect** below",
                         reply_markup=kb)
             return
-        url, state = oauth.start_login(user_id, provider, REDIRECT_URI)
+        url, state = oauth.start_login(user_id, provider, PUBLIC_CALLBACK_URI)
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"🔐 Login with {oauth.PROVIDERS[provider]['name']}", url=url)],
             [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],

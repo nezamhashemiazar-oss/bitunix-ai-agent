@@ -447,7 +447,7 @@ class Agent:
                     return ("Codex login — open this link and sign in with ChatGPT:\n"
                             f"{res['auth_url']}\n\n"
                             "After sign-in (and any Continue screens) the address bar must switch to a "
-                            "127.0.0.1:1455/auth/callback?... URL — that page may not load, that's fine: "
+                            "localhost:1455/auth/callback?... URL — that page may not load, that's fine: "
                             "copy the FULL URL (it contains code + client_id) and send it back here:\n"
                             "oauth codex <pasted-url>   (valid 15 minutes)\n"
                             "⚠️ If the ChatGPT app/home opens instead, open the link in Chrome (not Telegram's "

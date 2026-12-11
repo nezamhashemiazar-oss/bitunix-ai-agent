@@ -165,7 +165,7 @@ COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"        # VS Code GitHub Co
 CODEX_DYNAMIC_AUTH_URL = "https://auth.openai.com/api/accounts/authorize"
 CODEX_DYNAMIC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 CODEX_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
-CODEX_DYNAMIC_REDIRECT_URI = "http://127.0.0.1:1455/auth/callback"
+CODEX_DYNAMIC_REDIRECT_URI = "http://localhost:1455/auth/callback"  # Codex: loopback ONLY, never the public domain
 CODEX_DYNAMIC_RESOURCE = "https://api.openai.com/v1"
 CODEX_DYNAMIC_SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 
@@ -282,7 +282,12 @@ def _pkce():
 
 def start_login(user_id, provider, redirect_uri):
     cfg = PROVIDERS[provider]
-    if cfg.get("device_flow"):
+    if cfg.get("device_flow") and not (provider == "github" and cfg.get("client_secret")):
+        # Default GitHub = Copilot device flow (built-in client id, no redirect). ONLY when the user
+        # configured their OWN GitHub OAuth app (GITHUB_CLIENT_ID + GITHUB_CLIENT_SECRET in .env) does
+        # GitHub use the public domain callback below — that registration is theirs, so the domain is
+        # correct there. Codex is the opposite: its app is registered ONLY for localhost:1455 (forced
+        # just below), and a public-domain redirect is exactly what invalid_authorize_client means.
         raise RuntimeError("This provider uses device login (start_github_device), not a browser redirect")
     if provider == "codex":
         # The Codex client is registered ONLY for the localhost loopback redirect; sending the bot's
@@ -418,7 +423,7 @@ async def exchange_code(state, code, client_id=""):
         try:
             if json.loads(f.read_text()).get("state") == state:
                 user_id = int(f.stem.split("_")[2])
-                pasted = f"http://127.0.0.1:1455/auth/callback?code={code}&state={state}&client_id={client_id}"
+                pasted = f"{CODEX_DYNAMIC_REDIRECT_URI}?code={code}&state={state}&client_id={client_id}"
                 await exchange_codex_dynamic(user_id, pasted)
                 return user_id, "codex"
         except Exception:

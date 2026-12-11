@@ -242,7 +242,7 @@ async def test_oauth_login_codex_dynamic_from_chat(monkeypatch):
         url = next(line for line in r1.splitlines() if line.startswith("http"))
         state = parse_qs(urlparse(url).query)["state"][0]
         reply = await a._local_command(
-            f"oauth codex http://127.0.0.1:1455/auth/callback?code=zz&state={state}&client_id=issued-9")
+            f"oauth codex http://localhost:1455/auth/callback?code=zz&state={state}&client_id=issued-9")
         assert "Brain connected: codex" in reply
         assert a.llm.provider == "codex" and a.llm.account_id == "acc-dyn"
         assert a.llm.base_url == "https://api.openai.com/v1"   # dynamic tokens live on the API resource

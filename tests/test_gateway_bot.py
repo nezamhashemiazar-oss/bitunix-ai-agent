@@ -88,6 +88,16 @@ def test_codex_client_id_is_the_real_muse_one(gwmod, monkeypatch):
     assert gwmod._codex_client_id() == gwmod.CODEX_CLIENT_ID_DEFAULT
 
 
+def test_github_generic_flow_uses_public_domain_only_with_own_oauth_app(gwmod):
+    """Separation: GitHub with OWN OAuth app (client secret in .env) -> public domain callback is correct.
+    Without it, GitHub stays device-flow. Codex never uses the domain (covered above)."""
+    from urllib.parse import parse_qs, urlparse
+    domain_cb = "https://trad.jrockmachine.dpdns.org/oauth/callback"
+    gwmod.PROVIDERS["github"]["client_secret"] = "test-secret"
+    url, _ = gwmod.start_login(7, "github", domain_cb)
+    assert parse_qs(urlparse(url).query)["redirect_uri"][0] == domain_cb
+
+
 @pytest.mark.asyncio
 async def test_codex_authorize_url_matches_muse_opencode_params(gwmod):
     from urllib.parse import parse_qs, urlparse
@@ -153,9 +163,9 @@ async def test_codex_dynamic_flow_and_refresh(gwmod, monkeypatch):
     q = parse_qs(urlparse(url).query)
     assert q["client_id"][0] == "dynamic_agent_client"
     assert "chatgpt.tokens.use.direct" in q["scope"][0] and q["resource"][0] == "https://api.openai.com/v1"
-    assert q["redirect_uri"][0] == "http://127.0.0.1:1455/auth/callback"
+    assert q["redirect_uri"][0] == "http://localhost:1455/auth/callback"  # Codex: loopback ONLY, never the public domain
     state = q["state"][0]
-    pasted = f"http://127.0.0.1:1455/auth/callback?code=zz&state={state}&client_id=issued-41"
+    pasted = f"http://localhost:1455/auth/callback?code=zz&state={state}&client_id=issued-41"
     tok = await gwmod.exchange_codex_paste(41, pasted)
     assert tok["flow"] == "dynamic" and tok["client_id"] == "issued-41" and tok["account_id"] == "acc-dyn1"
     assert gwmod.get_default_provider(41) == "codex"
