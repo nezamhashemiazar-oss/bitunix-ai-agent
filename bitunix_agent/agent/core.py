@@ -397,8 +397,8 @@ class Agent:
         args = rest.split()
         cmd = args[0].lower() if args else ""
         help_text = ("OAuth connections (no client id or key in .env needed):\n"
-                     "oauth login codex — ChatGPT/Codex subscription login (link, then paste the redirect URL back)\n"
-                     "oauth codex <paste> — finish Codex login with the pasted localhost:1455 URL or code\n"
+                     "oauth login codex — ChatGPT/Codex device-code login (open auth.openai.com/codex/device, enter code, then 'oauth codex done')\n"
+                     "oauth login codex browser + oauth codex <paste> — browser login with pasted localhost:1455 URL/code\n"
                      "oauth login copilot — GitHub Copilot device login, then: oauth copilot done\n"
                      "oauth gateway add <base_url> [key] [model] — e.g. oauth gateway add http://127.0.0.1:20128/v1\n"
                      "oauth list | oauth activate <provider-or-id> | oauth disconnect [provider-or-id]\n"
@@ -420,12 +420,26 @@ class Agent:
             if cmd == "login":
                 target = normalize_provider(args[1]) if len(args) > 1 else ""
                 if target == "codex":
-                    res = await oauth_mod.start_codex_login(self.oauth)
-                    return ("Codex login — open this link and sign in (client id is built in, nothing to put in .env):\n"
-                            f"{res['auth_url']}\n\n"
-                            "After login the browser lands on a localhost:1455 page that may not load — that's fine: "
-                            "copy the FULL URL from the address bar and send it back here:\n"
-                            "oauth codex <pasted-url>   (valid 15 minutes)")
+                    if len(args) > 2 and args[2].lower() == "browser":
+                        res = await oauth_mod.start_codex_login(self.oauth)
+                        return ("Codex browser login — open this link and sign in (client id is built in, nothing to put in .env):\n"
+                                f"{res['auth_url']}\n\n"
+                                "After login the browser lands on a localhost:1455 page that may not load — that's fine: "
+                                "copy the FULL URL from the address bar and send it back here:\n"
+                                "oauth codex <pasted-url>   (valid 15 minutes)")
+                    try:
+                        res = await oauth_mod.start_codex_device(self.oauth)
+                    except Exception as e:  # device endpoint unreachable from this server: browser flow still works
+                        res = await oauth_mod.start_codex_login(self.oauth)
+                        return (f"⚠️ Codex device login unavailable ({str(e)[:160]}). Browser login instead:\n"
+                                f"{res['auth_url']}\n\n"
+                                "Sign in, copy the FULL localhost:1455 URL from the address bar, then send:\n"
+                                "oauth codex <pasted-url>")
+                    return ("Codex login (device code — no redirect, works on phone; client id built in):\n"
+                            f"1. Open {res['verification_uri']}\n"
+                            f"2. Sign in and enter this code: {res['user_code']}\n"
+                            "3. Then send: oauth codex done\n\n"
+                            "(Prefer the browser paste flow? Send: oauth login codex browser)")
                 if target == "copilot":
                     res = await oauth_mod.start_copilot_login(self.oauth)
                     return ("GitHub Copilot login — open this link and enter the code (no client id needed):\n"
@@ -438,6 +452,12 @@ class Agent:
                                                             args[4] if len(args) > 4 else "")
                     return self.activate_connection(conn) + " (gateway connection)"
                 return "Which provider? 'oauth login codex', 'oauth login copilot', or 'oauth gateway add <url>'."
+            if cmd == "codex" and len(args) > 1 and args[1].lower() in ("done", "poll", "check"):
+                res = await oauth_mod.complete_codex_device(self.oauth)
+                if res.get("pending"):
+                    return ("⏳ Still waiting for approval at auth.openai.com/codex/device. "
+                            "Enter the code there, then send 'oauth codex done' again.")
+                return self.activate_connection(res)
             if cmd == "codex" and len(args) > 1 and args[1].lower() not in ("done", "poll", "check"):
                 paste = " ".join(args[1:])
                 conn = await oauth_mod.complete_codex_login(

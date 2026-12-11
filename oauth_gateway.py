@@ -547,11 +547,14 @@ async def start_codex_manual(user_id):
     }
     return f"{PROVIDERS['codex']['auth_url']}?{urlencode(params)}"
 
-async def exchange_codex_manual(user_id, code):
-    f = DATA_DIR / f"codex_{user_id}.json"
-    if not f.exists():
-        raise RuntimeError("No Codex login started, tap Codex in /login first")
-    saved = json.loads(f.read_text())
+def _codex_device_headers():
+    # Muse's default auth client sends this UA + originator header on deviceauth calls.
+    return {"Content-Type": "application/json", "User-Agent": "codex_cli_rs/0.0.0 (Linux; x86_64)",
+            "originator": "codex_cli_rs"}
+
+
+async def _exchange_code_for_tokens(user_id, code, verifier, redirect_uri):
+    """Shared token exchange for the browser (paste) flow and the device flow."""
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.post(
             PROVIDERS["codex"]["token_url"],
@@ -559,12 +562,15 @@ async def exchange_codex_manual(user_id, code):
                 "grant_type": "authorization_code",
                 "code": code.strip(),
                 "client_id": PROVIDERS["codex"]["client_id"],
-                "redirect_uri": "http://localhost:1455/auth/callback",
-                "code_verifier": saved["verifier"],
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
             },
             headers={"Accept": "application/json"},
         )
-        d = r.json()
+        try:
+            d = r.json()
+        except Exception:
+            raise RuntimeError(f"Codex exchange failed: HTTP {r.status_code} {r.text[:200]}")
         if "error" in d:
             raise RuntimeError(f"Codex exchange failed: {d}")
     token_data = {
@@ -583,6 +589,72 @@ async def exchange_codex_manual(user_id, code):
     all_tokens[f"{user_id}:codex"] = token_data
     all_tokens[f"{user_id}:default"] = "codex"
     _save_all(all_tokens)
+    return token_data
+
+
+async def exchange_codex_manual(user_id, code):
+    f = DATA_DIR / f"codex_{user_id}.json"
+    if not f.exists():
+        raise RuntimeError("No Codex login started, tap Codex in /login first")
+    saved = json.loads(f.read_text())
+    token_data = await _exchange_code_for_tokens(
+        user_id, code, saved["verifier"], "http://localhost:1455/auth/callback")
+    f.unlink(missing_ok=True)
+    return token_data
+
+
+def _device_interval(raw) -> float:
+    try:
+        return max(1.0, float(str(raw or 5)))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+async def start_codex_device(user_id):
+    """Codex DEVICE flow (same as Muse --device-auth / OpenCode headless): no redirect_uri at all,
+    so OpenAI's invalid_authorize_client cannot happen. Returns (verification_url, user_code)."""
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post("https://auth.openai.com/api/accounts/deviceauth/usercode",
+                         json={"client_id": PROVIDERS["codex"]["client_id"]},
+                         headers=_codex_device_headers())
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if r.status_code != 200 or not isinstance(d, dict) or not d.get("device_auth_id"):
+        raise RuntimeError(f"Codex device login could not start (HTTP {r.status_code}): {str(d or r.text)[:220]}")
+    (DATA_DIR / f"codex_device_{user_id}.json").write_text(json.dumps({
+        "device_auth_id": d["device_auth_id"], "user_code": d.get("user_code") or d.get("usercode", ""),
+        "interval": _device_interval(d.get("interval")), "created": time.time(),
+    }))
+    return "https://auth.openai.com/codex/device", (d.get("user_code") or d.get("usercode", ""))
+
+
+async def poll_codex_device(user_id):
+    """One poll attempt: {'pending': True} while waiting, token_data when approved, raises when expired/denied."""
+    f = DATA_DIR / f"codex_device_{user_id}.json"
+    if not f.exists():
+        raise RuntimeError("No Codex device login started — tap Codex in /login first")
+    saved = json.loads(f.read_text())
+    if saved.get("created") and time.time() - float(saved["created"]) > 900:
+        f.unlink(missing_ok=True)
+        raise RuntimeError("Codex device code expired (15 min) — tap Codex in /login again")
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post("https://auth.openai.com/api/accounts/deviceauth/token",
+                         json={"device_auth_id": saved["device_auth_id"], "user_code": saved.get("user_code", "")},
+                         headers=_codex_device_headers())
+    if r.status_code in (403, 404):
+        return {"pending": True, "interval": _device_interval(saved.get("interval"))}
+    if r.status_code != 200:
+        raise RuntimeError(f"Codex device login failed (HTTP {r.status_code}): {r.text[:200]}")
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if not isinstance(d, dict) or not d.get("authorization_code") or not d.get("code_verifier"):
+        raise RuntimeError(f"Codex device login returned no code: {str(d)[:220]}")
+    token_data = await _exchange_code_for_tokens(
+        user_id, d["authorization_code"], d["code_verifier"], "https://auth.openai.com/deviceauth/callback")
     f.unlink(missing_ok=True)
     return token_data
 

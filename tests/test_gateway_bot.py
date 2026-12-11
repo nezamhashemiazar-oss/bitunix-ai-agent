@@ -58,7 +58,7 @@ def _fake_client(monkeypatch, gw, post_map=None, get_map=None):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, data=None, headers=None):
+        async def post(self, url, data=None, headers=None, **kw):
             return take(post_map, url)
 
         async def get(self, url, headers=None):
@@ -122,6 +122,23 @@ async def test_exchange_code_routes_to_the_provider_that_started_login(gwmod, mo
     assert (user_id, prov) == (777, "github")
     assert gwmod.list_logged_in(777) == ["github"]
     assert gwmod.get_default_provider(777) == "github"
+
+
+@pytest.mark.asyncio
+async def test_codex_device_flow(gwmod, monkeypatch):
+    access = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-dev1"}})
+    _fake_client(monkeypatch, gwmod, post_map={
+        "deviceauth/usercode": [FakeResp({"device_auth_id": "da-9", "user_code": "KLMN-2345", "interval": "5"})],
+        "deviceauth/token": [FakeResp({}, 403),
+                             FakeResp({"authorization_code": "ac-9", "code_verifier": "cv-9", "code_challenge": "cc"})],
+        "auth.openai.com/oauth/token": [FakeResp({"access_token": access, "refresh_token": "rt", "expires_in": 3600})],
+    })
+    url, code = await gwmod.start_codex_device(31)
+    assert url == "https://auth.openai.com/codex/device" and code == "KLMN-2345"
+    assert (await gwmod.poll_codex_device(31)).get("pending") is True
+    tok = await gwmod.poll_codex_device(31)
+    assert tok["account_id"] == "acc-dev1" and gwmod.get_default_provider(31) == "codex"
+    assert not (gwmod.DATA_DIR / "codex_device_31.json").exists()
 
 
 @pytest.mark.asyncio
@@ -196,6 +213,46 @@ async def test_codex_handler_accepts_full_redirect_url(tgmod, gwmod, monkeypatch
     await tgmod.codex_code_handler(update, ctx)
     assert seen == {"user_id": 88, "code": "AbC123"}
     assert "Logged in to Codex" in replies[0]
+
+
+@pytest.mark.asyncio
+async def test_telegram_codex_button_starts_device_flow(tgmod, gwmod, monkeypatch):
+    async def fake_start(user_id):
+        return "https://auth.openai.com/codex/device", "CODE-77"
+
+    monkeypatch.setattr(gwmod, "start_codex_device", fake_start)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=66), data="oauth_login:codex")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "CODE-77" in captured["text"]
+    datas = [b.callback_data for row in captured["reply_markup"].inline_keyboard for b in row if b.callback_data]
+    assert "oauth_codex_done" in datas and "oauth_codex_browser" in datas
+
+
+@pytest.mark.asyncio
+async def test_telegram_codex_done_shows_waiting(tgmod, gwmod, monkeypatch):
+    async def fake_poll(user_id):
+        return {"pending": True, "interval": 5}
+
+    monkeypatch.setattr(gwmod, "poll_codex_device", fake_poll)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=66), data="oauth_codex_done")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "Still waiting" in captured["text"]
 
 
 @pytest.mark.asyncio

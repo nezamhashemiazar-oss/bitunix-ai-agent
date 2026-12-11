@@ -134,28 +134,71 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         await _edit(q, "✅ Logged in to GitHub Copilot!\n\nNow pick your default model:", reply_markup=kb)
         return
+    if data == "oauth_codex_done":
+        try:
+            res = await oauth.poll_codex_device(user_id)
+        except Exception as e:
+            await _edit(q, f"❌ {e}")
+            return
+        if isinstance(res, dict) and res.get("pending"):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_codex_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q, "⏳ Still waiting for approval on auth.openai.com/codex/device. "
+                           "Enter the code there, then tap Connect again.", reply_markup=kb)
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 My Models", callback_data="oauth_models")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+        ])
+        await _edit(q, "✅ Logged in to Codex!\n\nNow pick your default model:", reply_markup=kb)
+        return
+    if data == "oauth_codex_browser":
+        try:
+            url = await oauth.start_codex_manual(user_id)
+        except Exception as e:
+            await _edit(q, f"❌ Codex browser login failed to start: {e}")
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔐 Open Codex Login", url=url)],
+            [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+        ])
+        await _edit(q,
+                    "**Codex Browser Login (copy/paste)**\n\n"
+                    "1. Tap **🔐 Open Codex Login** and sign in with ChatGPT\n"
+                    "2. Browser lands on `http://localhost:1455/auth/callback?...` and may not load — **that's normal**\n"
+                    "3. Copy the FULL URL from the address bar and send it here:\n"
+                    "`/codex <pasted-url>`  (or just the code)",
+                    reply_markup=kb)
+        return
     if data.startswith("oauth_login:"):
         provider = data.split(":", 1)[1]
         if provider == "codex":
+            # DEVICE flow first: no redirect_uri at all (the browser flow's invalid_authorize_client
+            # cannot happen) and it works best on a phone. Browser paste stays as fallback.
             try:
-                url = await oauth.start_codex_manual(user_id)
+                verify_url, user_code = await oauth.start_codex_device(user_id)
                 kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔐 Open Codex Login", url=url)],
+                    [InlineKeyboardButton("🔐 Open auth.openai.com/codex/device", url=verify_url)],
+                    [InlineKeyboardButton("✅ I've entered the code — Connect", callback_data="oauth_codex_done")],
+                    [InlineKeyboardButton("🌐 Browser login instead", callback_data="oauth_codex_browser")],
                     [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
                 ])
-                await q.edit_message_text(
-                    "**Codex Login (Railway - Copy/Paste)**\n\n"
-                    "1. Tap **🔐 Open Codex Login**\n"
-                    "2. Login with ChatGPT\n"
-                    "3. Browser will try to open `localhost:1455` and fail - **that's normal**\n"
-                    "4. Copy the `code=...` from the URL bar\n"
-                    "5. Send it here like this:\n"
-                    "`/codex AbC123...`",
-                    reply_markup=kb,
-                    parse_mode="Markdown",
-                )
+                await _edit(q,
+                            "**Codex Login (device code — no redirect, works on phone)**\n\n"
+                            "1. Tap **🔐 Open auth.openai.com/codex/device**\n"
+                            f"2. Sign in and enter this code: `{user_code}`\n"
+                            "3. Tap **✅ I've entered the code — Connect** below",
+                            reply_markup=kb)
             except Exception as e:
-                await q.edit_message_text(f"❌ Codex login failed to start: {e}")
+                await _edit(q,
+                            f"⚠️ Device login could not start ({e}).\n\n"
+                            "Use the browser login instead:",
+                            reply_markup=InlineKeyboardMarkup([
+                                [InlineKeyboardButton("🌐 Browser login (paste)", callback_data="oauth_codex_browser")],
+                                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+                            ]))
             return
         if provider == "github":
             # Copilot DEVICE flow with the built-in public client id — no GITHUB_CLIENT_ID/SECRET in .env.

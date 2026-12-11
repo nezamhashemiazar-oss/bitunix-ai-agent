@@ -48,6 +48,10 @@ COPILOT_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ec62998a0"   # VS Code's GitHub Copil
 CODEX_AUTH_URL = "https://auth.openai.com/oauth/authorize"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback"
+CODEX_DEVICE_USERCODE_URL = "https://auth.openai.com/api/accounts/deviceauth/usercode"
+CODEX_DEVICE_TOKEN_URL = "https://auth.openai.com/api/accounts/deviceauth/token"
+CODEX_DEVICE_VERIFY_URL = "https://auth.openai.com/codex/device"
+CODEX_DEVICE_REDIRECT_URI = "https://auth.openai.com/deviceauth/callback"
 CODEX_DEFAULT_MODEL = "gpt-5-codex"
 
 COPILOT_DEVICE_URL = "https://github.com/login/device/code"
@@ -122,6 +126,30 @@ async def _post_form(url: str, data: dict, headers: dict | None = None) -> dict:
         return r.json()
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"OAuth HTTP {r.status_code}: {(r.text or '')[:300]}") from e
+
+
+async def _post_json_status(url: str, body: dict, headers: dict | None = None) -> tuple[int, dict]:
+    """POST JSON, return (status, parsed-body-or-{}). Used by the Codex device flow (403/404 = still waiting)."""
+    async with httpx.AsyncClient(timeout=60, trust_env=True) as c:
+        r = await c.post(url, json=body, headers={"Accept": "application/json", **(headers or {})})
+    try:
+        d = r.json()
+    except Exception:  # noqa: BLE001
+        d = {}
+    return r.status_code, d if isinstance(d, dict) else {}
+
+
+def _codex_device_headers() -> dict:
+    # Muse's default auth client sends this UA + originator header on deviceauth calls.
+    return {"Content-Type": "application/json", "User-Agent": "codex_cli_rs/0.0.0 (Linux; x86_64)",
+            "originator": "codex_cli_rs"}
+
+
+def _device_interval(raw) -> float:
+    try:
+        return max(1.0, float(str(raw or 5)))
+    except (TypeError, ValueError):
+        return 5.0
 
 
 async def _get_json(url: str, headers: dict | None = None) -> dict:
@@ -357,6 +385,43 @@ async def complete_codex_login(store: ConnectionStore, code: str | None = None,
         "grant_type": "authorization_code", "client_id": codex_client_id(), "code": code,
         "redirect_uri": CODEX_REDIRECT_URI, "code_verifier": row["verifier"],
     })
+
+
+async def start_codex_device(store: ConnectionStore) -> dict:
+    """Codex DEVICE flow (Muse --device-auth / OpenCode headless): the browser step has NO
+    redirect_uri at all, so OpenAI's invalid_authorize_client cannot happen; works best on a phone."""
+    status, resp = await _post_json_status(CODEX_DEVICE_USERCODE_URL, {"client_id": codex_client_id()},
+                                           headers=_codex_device_headers())
+    if status != 200 or not resp.get("device_auth_id"):
+        raise RuntimeError(f"Codex device login could not start (HTTP {status}): {str(resp)[:220]}")
+    state = secrets.token_urlsafe(24)
+    store.save_state(state, "codex-device", verifier=resp.get("user_code") or resp.get("usercode") or "",
+                     device_code=resp["device_auth_id"], ttl=900)
+    return {"provider": "codex", "verification_uri": CODEX_DEVICE_VERIFY_URL,
+            "user_code": resp.get("user_code") or resp.get("usercode") or "",
+            "interval": _device_interval(resp.get("interval")), "expires_in": 900,
+            "instruction": f"Open {CODEX_DEVICE_VERIFY_URL}, sign in and enter the code, then send 'oauth codex done'."}
+
+
+async def complete_codex_device(store: ConnectionStore) -> dict:
+    """One poll attempt: {'pending': True} while waiting, saved connection dict when approved."""
+    row = store.peek_state("codex-device")
+    if not row or not row.get("device_code"):
+        raise RuntimeError("No Codex device login in progress. Send 'oauth login codex' first.")
+    status, resp = await _post_json_status(CODEX_DEVICE_TOKEN_URL,
+                                           {"device_auth_id": row["device_code"], "user_code": row.get("verifier") or ""},
+                                           headers=_codex_device_headers())
+    if status in (403, 404):
+        return {"pending": True, "provider": "codex", "interval": 5}
+    if status != 200 or not resp.get("authorization_code") or not resp.get("code_verifier"):
+        raise RuntimeError(f"Codex device login failed (HTTP {status}): {str(resp)[:220]}")
+    conn = await _codex_token_exchange(store, {
+        "grant_type": "authorization_code", "client_id": codex_client_id(),
+        "code": resp["authorization_code"], "redirect_uri": CODEX_DEVICE_REDIRECT_URI,
+        "code_verifier": resp["code_verifier"],
+    })
+    store.pop_state(row["state"], "codex-device")
+    return conn
 
 
 async def refresh_codex(store: ConnectionStore, conn: dict) -> dict:

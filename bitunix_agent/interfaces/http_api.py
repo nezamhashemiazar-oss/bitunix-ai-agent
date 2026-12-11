@@ -81,10 +81,13 @@ input,textarea{width:100%;box-sizing:border-box;padding:8px;margin:6px 0}code{ba
 <p>The first Telegram user to log in becomes the owner (same claim as messaging the bot).</p></div>
 <div class="card"><h3>2a. Codex / ChatGPT subscription</h3>
 <button id="codex-start">Login with ChatGPT (Codex)</button>
+<div id="codex-dev-box" hidden><p>Open <a id="codex-dev-url" target="_blank" rel="noopener">auth.openai.com/codex/device</a>, sign in and enter code <code id="codex-dev-code"></code></p>
+<button id="codex-poll">I've entered the code — Connect</button></div>
 <div id="codex-box" hidden><p><a id="codex-url" target="_blank" rel="noopener">open the ChatGPT login link</a></p>
 <p>After login your browser lands on a localhost page that may not load — copy the <b>full URL</b> from the address bar and paste it here:</p>
 <textarea id="codex-paste" rows="3" placeholder="http://localhost:1455/auth/callback?code=...&amp;state=..."></textarea>
-<button id="codex-done">Finish Codex login</button></div></div>
+<button id="codex-done">Finish Codex login</button></div>
+<p><button id="codex-browser-btn">Browser paste login instead</button></p></div>
 <div class="card"><h3>2b. GitHub Copilot subscription</h3>
 <button id="copilot-start">Login with GitHub Copilot</button>
 <div id="copilot-box" hidden><p>Open <a id="copilot-url" target="_blank" rel="noopener">github.com/login/device</a> and enter code <code id="copilot-code"></code></p>
@@ -114,7 +117,13 @@ fetch('/v1/auth/telegram/config').then(r=>r.json()).then(c=>{
   $('tg-slot').replaceWith(s);}).catch(()=>{$('tg-slot').textContent='Telegram login unavailable.';});
 let deviceCode='';
 $('codex-start').onclick=async()=>{try{const d=await api('/v1/connections',{method:'POST',body:JSON.stringify({provider:'codex'})});
-  $('codex-url').href=d.auth_url;$('codex-box').hidden=false;show('Codex: open the link, log in, paste the localhost URL back below.');}catch(e){show(e.message,1);}};
+  if(d.user_code){$('codex-dev-url').href=d.verification_uri;$('codex-dev-code').textContent=d.user_code;$('codex-dev-box').hidden=false;
+    show('Codex device: open the link, enter the code, then press Connect.');}
+  else{$('codex-url').href=d.auth_url;$('codex-box').hidden=false;show('Codex device unavailable ('+(d.device_error||'')+') — browser login below: open, log in, paste URL.');}}catch(e){show(e.message,1);}};
+$('codex-poll').onclick=async()=>{try{const d=await api('/v1/connections/codex/device/poll',{method:'POST',body:'{}'});
+  show(d.pending?'Still waiting for approval on auth.openai.com/codex/device — enter the code, then press Connect again.':(d.detail||'Codex connected.'));if(!d.pending)refresh();}catch(e){show(e.message,1);}};
+$('codex-browser-btn').onclick=async()=>{try{const d=await api('/v1/connections',{method:'POST',body:JSON.stringify({provider:'codex',flow:'browser'})});
+  $('codex-url').href=d.auth_url;$('codex-box').hidden=false;show('Codex browser: open link, log in, paste localhost URL below.');}catch(e){show(e.message,1);}};
 $('codex-done').onclick=async()=>{try{const d=await api('/v1/connections/codex/complete',{method:'POST',body:JSON.stringify({redirect_url:$('codex-paste').value.trim()})});
   show(d.detail||'Codex connected.');refresh();}catch(e){show(e.message,1);}};
 $('copilot-start').onclick=async()=>{try{const d=await api('/v1/connections',{method:'POST',body:JSON.stringify({provider:'copilot'})});
@@ -335,7 +344,12 @@ def build_app(agent) -> Starlette:
         store = _oauth_store()
         prov = oauth_mod.normalize_provider(b.get("provider") or b.get("type") or "")
         if prov == "codex":
-            return {"ok": True, **await oauth_mod.start_codex_login(store)}
+            if str(b.get("flow") or "").lower() == "browser":
+                return {"ok": True, **await oauth_mod.start_codex_login(store)}
+            try:
+                return {"ok": True, **await oauth_mod.start_codex_device(store)}
+            except Exception as e:  # device endpoint unreachable from this server: browser flow still works
+                return {"ok": True, "device_error": str(e)[:200], **await oauth_mod.start_codex_login(store)}
         if prov == "copilot":
             return {"ok": True, **await oauth_mod.start_copilot_login(store)}
         if prov in ("gateway", "custom", ""):
@@ -351,6 +365,12 @@ def build_app(agent) -> Starlette:
             _oauth_store(), code=str(b.get("code") or "") or None,
             redirect_url=str(b.get("redirect_url") or b.get("url") or "") or None, state=str(b.get("state") or "") or None)
         return {"ok": True, "connection": oauth_mod.public_connection(conn), "detail": agent.activate_connection(conn)}
+
+    async def codex_device_poll(req: Request):
+        res = await oauth_mod.complete_codex_device(_oauth_store())
+        if res.get("pending"):
+            return {"ok": True, "pending": True, "provider": "codex", "interval": res.get("interval", 5)}
+        return {"ok": True, "connection": oauth_mod.public_connection(res), "detail": agent.activate_connection(res)}
 
     async def copilot_poll(req: Request):
         b = await _body(req)
@@ -401,6 +421,7 @@ def build_app(agent) -> Starlette:
         Route("/v1/connections", guarded(connections_list)),
         Route("/v1/connections", guarded(connections_create), methods=["POST"]),
         Route("/v1/connections/codex/complete", guarded(codex_complete), methods=["POST"]),
+        Route("/v1/connections/codex/device/poll", guarded(codex_device_poll), methods=["POST"]),
         Route("/v1/connections/copilot/poll", guarded(copilot_poll), methods=["POST"]),
         Route("/v1/connections/{cid}/activate", guarded(connection_activate), methods=["POST"]),
         Route("/v1/connections/{cid}", guarded(connection_delete), methods=["DELETE"]),

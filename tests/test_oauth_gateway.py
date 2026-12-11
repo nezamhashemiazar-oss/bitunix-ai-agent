@@ -178,13 +178,46 @@ async def test_oauth_login_codex_from_chat_needs_no_env(monkeypatch):
     monkeypatch.setattr(oauth_mod, "_post_form", fake_post_form)
     a = _agent()
     try:
-        r1 = await a._local_command("oauth login codex")
+        r1 = await a._local_command("oauth login codex browser")
         assert "auth.openai.com/oauth/authorize" in r1 and oauth_mod.CODEX_CLIENT_ID_DEFAULT in r1
         state = parse_qs(urlparse(r1.splitlines()[1]).query)["state"][0]
         reply = await a.chat("tg:1", f"oauth codex http://localhost:1455/auth/callback?code=abc123&state={state}")
         assert "Brain connected: codex" in reply
         assert a.llm.provider == "codex" and a.llm.account_id == "acc-123"
         assert "ACTIVE" in await a._local_command("oauth list")
+    finally:
+        await a.stop()
+
+
+@pytest.mark.asyncio
+async def test_oauth_login_codex_device_flow_from_chat(monkeypatch):
+    """Default `oauth login codex` is now the device flow (no redirect_uri -> no invalid_authorize_client)."""
+    access = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-dev"}, "email": "d@e.f"})
+    polls = iter([(403, {}), (200, {"authorization_code": "ac-1", "code_verifier": "cv-1", "code_challenge": "cc"})])
+
+    async def fake_post_json_status(url, body, headers=None):
+        if "deviceauth/usercode" in url:
+            assert body["client_id"] == oauth_mod.CODEX_CLIENT_ID_DEFAULT
+            return 200, {"device_auth_id": "da-1", "user_code": "WXYZ-9876", "interval": "5"}
+        assert "deviceauth/token" in url and body["device_auth_id"] == "da-1" and body["user_code"] == "WXYZ-9876"
+        return next(polls)
+
+    async def fake_post_form(url, data, headers=None):
+        assert data["redirect_uri"] == oauth_mod.CODEX_DEVICE_REDIRECT_URI and data["code"] == "ac-1"
+        return {"access_token": access, "refresh_token": "rt-d", "expires_in": 3600}
+
+    monkeypatch.setattr(oauth_mod, "_post_json_status", fake_post_json_status)
+    monkeypatch.setattr(oauth_mod, "_post_form", fake_post_form)
+    a = _agent()
+    try:
+        r1 = await a._local_command("oauth login codex")
+        assert "auth.openai.com/codex/device" in r1 and "WXYZ-9876" in r1
+        assert "oauth/authorize" not in r1
+        pending = await a._local_command("oauth codex done")
+        assert "Still waiting" in pending
+        reply = await a._local_command("oauth codex done")
+        assert "Brain connected: codex" in reply
+        assert a.llm.provider == "codex" and a.llm.account_id == "acc-dev"
     finally:
         await a.stop()
 
