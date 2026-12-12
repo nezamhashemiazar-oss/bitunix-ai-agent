@@ -70,6 +70,37 @@ async def test_http_transport_anthropic_no_sdk():
     assert out["content"] == "hi" and out["tool_calls"][0]["arguments"] == {"symbol": "ETH"}
 
 
+@pytest.mark.asyncio
+async def test_free_usage_limit_429_is_not_retried(monkeypatch):
+    """OpenCode free-tier 429 (FreeUsageLimit): waiting won't undo a daily cap — fail fast
+    in ONE call instead of burning minutes of retries (which also blocked Telegram /login)."""
+    import time as _time
+    import httpx
+    from bitunix_agent.agent import llm as llm_mod
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(429, headers={"Retry-After": "60"}, json={
+            "type": "error", "error": {"type": "FreeUsageLimitError",
+                                       "message": "Free usage limit reached. Free models work in OpenCode"}})
+
+    real = httpx.AsyncClient
+
+    class C(real):
+        def __init__(self, *a, **k):
+            k.pop("trust_env", None)
+            super().__init__(*a, transport=httpx.MockTransport(handler), **k)
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", C)
+    monkeypatch.setenv("LLM_RETRIES", "3")
+    llm = LLM("gateway", "tok", "big-pickle", "https://opencode.ai/inference/openai/v1")
+    t0 = _time.monotonic()
+    with pytest.raises(RuntimeError, match="FreeUsageLimit"):
+        await llm._post("https://opencode.ai/inference/openai/v1/chat/completions",
+                        {"Authorization": "Bearer tok"}, {"model": "big-pickle", "messages": []})
+    assert calls["n"] == 1 and _time.monotonic() - t0 < 5
+
+
 def test_config_forgiving(monkeypatch):
     import importlib, bitunix_agent.config as cfg
     monkeypatch.setenv("CONFIRM_ABOVE_NOTIONAL", "never")

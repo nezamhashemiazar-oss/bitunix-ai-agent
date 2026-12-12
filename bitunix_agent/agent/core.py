@@ -562,6 +562,11 @@ def _llm_error_text(e: Exception, provider: str = "", base_url: str = "", model:
     if "oauth connection" in msg.lower() or "could not refresh" in msg.lower():
         return (f"{msg[:300]}\nFix: send 'oauth login {provider or 'codex'}' here (or use the /gateway web page) "
                 "and paste the login result back. No .env keys/client ids are involved.")
+    if "FreeUsageLimit" in msg:
+        return ("The free-tier usage limit for this model/account is used up (HTTP 429 FreeUsageLimit). "
+                "Your login and settings are fine — the free quota is simply exhausted. "
+                f"Try another model via /login -> My Models (currently {provider} at {base_url or '?'} model {model or '?'}), "
+                "wait for the quota to reset, or add credits / a paid plan.")
     if "insufficient_quota" in msg or "quota" in msg.lower() and "429" in msg:
         return ("The language model's credit/quota is used up (HTTP 429). Your settings are fine. "
                 "Top it up, or switch with: set LLM_API_KEY=... (and LLM_BASE_URL / LLM_MODEL if the provider changes).")

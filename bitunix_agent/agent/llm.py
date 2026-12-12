@@ -195,7 +195,9 @@ class LLM:
             if r.status_code < 400:
                 return _parse_body(r.text)
             retryable = r.status_code == 429 or r.status_code >= 500
-            if not retryable or attempt == retries or "insufficient_quota" in r.text:
+            # FreeUsageLimit (OpenCode free tier daily cap): waiting seconds/minutes won't undo
+            # it — fail fast instead of burning minutes of retries (and blocking the chat).
+            if not retryable or attempt == retries or "insufficient_quota" in r.text or "FreeUsageLimit" in r.text:
                 raise RuntimeError(f"LLM HTTP {r.status_code}: {r.text[:500]}")
             try:
                 wait = min(10.0 if self.auto else 60.0, float(r.headers.get("retry-after", "")))

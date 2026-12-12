@@ -109,6 +109,8 @@ def test_build_app_registers_merged_handlers(mainmod, monkeypatch):
             "gateway", "login", "codex", "set", "settings", "restart", "oauth"} <= commands
     assert any(isinstance(h, CallbackQueryHandler) for h in handlers)      # /login buttons
     assert sum(isinstance(h, MessageHandler) for h in handlers) >= 2       # plain chat + unknown-command catch-alls
+    # Concurrent updates: a chat call retrying a 429 for minutes must not block /login behind it.
+    assert getattr(app, "concurrent_updates", None)   # PTB stores it as an int semaphore when enabled
 
 
 # --------------------------------------------------------------------------- allow-list
@@ -275,6 +277,27 @@ async def test_sync_adopts_native_brain_then_follows_new_login_default(mainmod, 
     await mainmod._sync_gateway_tokens_to_agent(agent, uid)
     assert agent.activated and agent.activated[-1] != native["id"]  # now the /login default wins
     assert kv.get("GATEWAY_SYNC_ACTIVE_ID") == agent.activated[-1]
+
+
+@pytest.mark.asyncio
+async def test_sync_is_serialized_across_concurrent_callers(mainmod, monkeypatch):
+    """Concurrent updates (chat + model picker) must never sync/refresh at the same time —
+    Kilo refresh tokens rotate, and a concurrent refresh revokes the grant family."""
+    active = {"n": 0, "max": 0}
+
+    async def fake_valid(user_id, provider=None):
+        active["n"] += 1
+        active["max"] = max(active["max"], active["n"])
+        await asyncio.sleep(0.02)
+        active["n"] -= 1
+        return {"access_token": "tok", "expires_at": time.time() + 3600} if provider == "kilo" else None
+
+    monkeypatch.setattr(mainmod.oauth, "get_valid_token", fake_valid)
+    monkeypatch.setattr(mainmod.oauth, "_load_all", lambda: {})
+    agent = _fake_agent()
+    await asyncio.gather(mainmod._sync_gateway_tokens_to_agent(agent, 5006),
+                         mainmod._sync_gateway_tokens_to_agent(agent, 5006))
+    assert active["max"] == 1
 
 
 # --------------------------------------------------------------------------- chat path

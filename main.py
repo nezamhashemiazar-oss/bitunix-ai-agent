@@ -133,7 +133,17 @@ def _chunks(text: str, n: int = 4000):
         yield text[i:i + n]
 
 
+_sync_lock = asyncio.Lock()
+
+
 async def _sync_gateway_tokens_to_agent(agent, user_id, force_default: bool = False) -> None:
+    # Serialized: concurrent updates (chat + model picker) must never refresh
+    # rotating-refresh-token providers (Kilo) at the same time.
+    async with _sync_lock:
+        return await _sync_gateway_tokens_to_agent_locked(agent, user_id, force_default)
+
+
+async def _sync_gateway_tokens_to_agent_locked(agent, user_id, force_default: bool = False) -> None:
     """Mirror standalone-/login tokens (oauth_gateway store) into the agent's connection
     store, refreshing via the gateway logic first, then activate the gateway-default
     provider — unless the active brain is an agent-native connection the user picked
@@ -522,7 +532,8 @@ def _build_tg_app():
     + full agent chat. Handler order matters: the catch-all TEXT/COMMAND
     agent handlers are registered LAST so specific commands win."""
     global _tg_app
-    b = Application.builder().token(TOKEN).connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(20)
+    b = (Application.builder().token(TOKEN).connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(20)
+         .concurrent_updates(True))   # a chat call retrying a 429 for minutes must not block /login behind it
     b = b.get_updates_connect_timeout(20).get_updates_read_timeout(40)
     proxy = os.getenv("TELEGRAM_PROXY") or os.getenv("ALL_PROXY") or os.getenv("all_proxy")
     if proxy:
