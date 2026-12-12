@@ -253,6 +253,22 @@ def build_app(agent) -> Starlette:
         return _json({"ok": True, "dry_run": agent.rest.dry_run, "ws": agent.ws.status(), "keys": agent.settings.has_keys,
                       "db": db, "oauth": oauth_info, "telegram": telegram_info})
 
+    async def telegram_webhook(req: Request):
+        """Fed by Telegram when the conflict takeover registered our webhook (see
+        TelegramInterface._switch_to_webhook). Secret header checked; 200 otherwise
+        (Telegram retries non-200 forever)."""
+        tg = getattr(agent, "telegram", None)
+        if tg is None or not getattr(tg, "webhook_active", False):
+            return _json({"ok": True, "detail": "webhook not active"})
+        if req.headers.get("x-telegram-bot-api-secret-token") != getattr(tg, "webhook_secret", ""):
+            return _json({"ok": False, "error": "bad_secret"}, status=401)
+        try:
+            payload = await req.json()
+        except Exception:  # noqa: BLE001
+            return _json({"ok": True, "detail": "bad json"})
+        ok = await tg.feed_update(payload)
+        return _json({"ok": bool(ok)})
+
     async def chat(req: Request):
         b = await _body(req)
         if not b.get("message"):
@@ -424,6 +440,7 @@ def build_app(agent) -> Starlette:
 
     routes = [
         Route("/", health),
+        Route("/telegram/webhook", telegram_webhook, methods=["POST"]),
         Route("/health", health),
         Route("/gateway", gateway_page),
         Route("/auth/telegram/callback", telegram_callback),

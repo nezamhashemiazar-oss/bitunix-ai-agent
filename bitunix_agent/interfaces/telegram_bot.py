@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
 import logging
 import os
@@ -36,7 +37,15 @@ class TelegramInterface:
         self._task: asyncio.Task | None = None
         # Exposed at GET / (health) so "bot is silent" can be diagnosed from outside without logs.
         self.status: dict = {"ready": False, "username": "", "last_error": "", "last_error_at": 0.0,
-                             "conflict": False, "allowed_users": len(self.allowed), "proxy": "", "api_url": ""}
+                             "conflict": False, "allowed_users": len(self.allowed), "proxy": "", "api_url": "",
+                             "mode": "polling"}
+        # Another copy polling the same bot token keeps stealing updates (Conflict) and the bot
+        # looks dead. If that persists, take over deterministically via webhook on our public URL.
+        self.webhook_path = "/telegram/webhook"
+        self.webhook_secret = secrets.token_urlsafe(32)
+        self.webhook_active = False
+        self._conflicts: list[float] = []
+        self._switching = False
         b = Application.builder().token(token).connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(20)
         b = b.get_updates_connect_timeout(20).get_updates_read_timeout(40)
         # Telegram is filtered in some countries: route it through a proxy (http://, https:// or socks5://)
@@ -165,6 +174,13 @@ class TelegramInterface:
         name = type(e).__name__
         is_conflict = name == "Conflict" or "conflict" in str(e).lower() or "terminated by other" in str(e).lower()
         self.status.update(last_error=f"{name}: {str(e)[:200]}", last_error_at=now, conflict=is_conflict)
+        if is_conflict and not self.webhook_active:
+            self._conflicts = [t for t in self._conflicts if now - t < 120] + [now]
+            if len(self._conflicts) >= 3 and not self._switching:
+                try:
+                    asyncio.get_running_loop().create_task(self._switch_to_webhook())
+                except RuntimeError:
+                    pass
         if now - getattr(self, "_last_poll_err", 0) < 60:
             return
         self._last_poll_err = now
@@ -174,12 +190,73 @@ class TelegramInterface:
         else:
             print(f"Telegram: connection hiccup ({type(e).__name__}). Retrying automatically.")
 
+    def _public_base(self) -> str:
+        """This deployment's public origin for the webhook (Railway domain first-class)."""
+        for raw in (os.getenv("PUBLIC_URL", ""),
+                    (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else ""),
+                    os.getenv("OAUTH_REDIRECT_URI", "")):
+            u = (raw or "").strip().rstrip("/")
+            if u.endswith("/oauth/callback"):
+                u = u[: -len("/oauth/callback")].rstrip("/")
+            if u and not u.startswith(("http://", "https://")):
+                u = "https://" + u
+            if u:
+                return u
+        return ""
+
+    async def _switch_to_webhook(self):
+        """Conflict takeover: stop polling, register OUR public URL as the webhook. Telegram then
+        delivers updates here; any other poller gets 409 and can no longer steal them."""
+        if self._switching or self.webhook_active:
+            return
+        base = self._public_base()
+        if not base:
+            log.warning("telegram conflict but no public URL to switch to webhook")
+            return
+        self._switching = True
+        try:
+            try:
+                await self.app.updater.stop()
+            except Exception:
+                pass
+            await self.app.bot.set_webhook(
+                f"{base}{self.webhook_path}", secret_token=self.webhook_secret,
+                drop_pending_updates=True)
+            self.webhook_active = True
+            self.status.update(mode="webhook", conflict=False, last_error="", ready=True,
+                               webhook_url=f"{base}{self.webhook_path}")
+            print(f"Telegram: another copy kept polling this token (Conflict) -> switched to webhook "
+                  f"{base}{self.webhook_path}. Stop the other copy when you can.")
+        except Exception as e:
+            log.warning("webhook takeover failed: %s", e)
+            self.status.update(last_error=f"webhook takeover failed: {str(e)[:200]}")
+        finally:
+            self._switching = False
+
+    async def feed_update(self, payload: dict) -> bool:
+        """Hand one webhook update to the Application's queue (the HTTP API route calls this)."""
+        if not self.webhook_active:
+            return False
+        try:
+            update = Update.de_json(payload, self.app.bot)
+        except Exception:
+            return False
+        if update is None:
+            return False
+        await self.app.update_queue.put(update)
+        return True
+
     async def _connect_forever(self):
         delay = 5
         while not self.ready:
             try:
                 await self.app.initialize()
                 await self.app.start()
+                # A webhook left by a previous run (or a takeover) blocks getUpdates with 409.
+                try:
+                    await self.app.bot.delete_webhook(drop_pending_updates=True)
+                except Exception:
+                    pass
                 await self.app.updater.start_polling(drop_pending_updates=True, error_callback=self._poll_error)
                 self.ready = True
                 me = self.app.bot.username

@@ -42,11 +42,49 @@ def test_health_exposes_telegram_diagnosis():
     assert "Conflict" in tg["last_error"]
 
 
+def test_telegram_webhook_route_feeds_updates():
+    """Conflict takeover: Telegram posts updates to /telegram/webhook; the route must
+    check the secret header and hand the payload to the interface."""
+    from types import SimpleNamespace as NS
+    fed = []
+
+    async def feed_update(payload):
+        fed.append(payload)
+        return True
+
+    a = Agent(Settings(db_path=":memory:", llm_api_key="", telegram_token="123456:TEST-token-for-telegram-login"))
+    a.telegram = NS(webhook_active=True, webhook_secret="s3cret", feed_update=feed_update)
+    with TestClient(build_app(a)) as c:
+        bad = c.post("/telegram/webhook", json={"update_id": 1}, headers={"X-Telegram-Bot-Api-Secret-Token": "nope"})
+        assert bad.status_code == 401 and fed == []
+        ok = c.post("/telegram/webhook", json={"update_id": 2}, headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"})
+        assert ok.status_code == 200 and fed == [{"update_id": 2}]
+    # inactive webhook: acknowledge (never make Telegram retry), do not feed
+    a.telegram = NS(webhook_active=False, webhook_secret="s3cret", feed_update=feed_update)
+    with TestClient(build_app(a)) as c:
+        r = c.post("/telegram/webhook", json={"update_id": 3}, headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"})
+        assert r.status_code == 200 and len(fed) == 1
+
+
+def test_public_base_normalizes_schemeless_oauth_redirect(monkeypatch):
+    from bitunix_agent.interfaces.telegram_bot import TelegramInterface
+    iface = TelegramInterface.__new__(TelegramInterface)
+    monkeypatch.delenv("PUBLIC_URL", raising=False)
+    monkeypatch.delenv("RAILWAY_PUBLIC_DOMAIN", raising=False)
+    monkeypatch.setenv("OAUTH_REDIRECT_URI", "trad.example.com/oauth/callback")
+    assert iface._public_base() == "https://trad.example.com"
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "svc.up.railway.app")
+    assert iface._public_base() == "https://svc.up.railway.app"   # Railway domain wins over redirect
+
+
 def test_telegram_status_tracks_poll_errors():
     from bitunix_agent.interfaces import telegram_bot as tb
     iface = tb.TelegramInterface.__new__(tb.TelegramInterface)   # no real Application needed
     iface.status = {"ready": True, "username": "x", "last_error": "", "last_error_at": 0.0, "conflict": False}
     iface._last_poll_err = 0.0
+    iface.webhook_active = False
+    iface._conflicts = []
+    iface._switching = False
     iface._poll_error(RuntimeError("Conflict: terminated by other getUpdates request"))
     assert iface.status["conflict"] is True and "Conflict" in iface.status["last_error"]
     assert iface.status["ready"] is True   # polling keeps retrying; only the error is recorded
