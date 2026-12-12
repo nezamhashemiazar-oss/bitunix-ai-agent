@@ -133,7 +133,7 @@ Talk to it in Telegram or Slack:
 | You say | It does |
 |---|---|
 | `set LLM_PROVIDER=deepseek` then `set LLM_API_KEY=sk-...` | sets its brain (works even before it has an LLM) |
-| `oauth login codex`, then paste the localhost redirect back (`oauth codex <url>`) | ChatGPT/Codex subscription brain — built-in OAuth client, **no client id/key in .env** |
+| `oauth login codex`, then paste the localhost redirect back (`oauth codex <url>`) — or `oauth login codex device` → `oauth codex done` | ChatGPT/Codex subscription brain — built-in OAuth client, **no client id/key in .env** |
 | `oauth login copilot` → `oauth copilot done` | GitHub Copilot subscription brain (device flow, no client id in .env) |
 | `oauth gateway add http://127.0.0.1:20128/v1` | any gateway you already logged into (9Router etc.); key optional |
 | `/gateway` in Telegram, or open `https://your-domain/gateway` | web OAuth gateway: **Login with Telegram** + Add Connection buttons (same connections) |
@@ -148,9 +148,15 @@ The HTTP API refuses remote requests until you `set API_TOKEN=...` because it ca
 Telegram at `/gateway` once and a token is created and stored for you (no .env editing).
 OAuth brains (`LLM_PROVIDER=codex|copilot|gateway`) need **no client id in .env**: the public Codex/Copilot OAuth
 clients are built in, exactly like a gateway dashboard's "Add Connection". `CODEX_CLIENT_ID` /
-`GITHUB_COPILOT_CLIENT_ID` exist only as optional overrides. (The standalone top-level gateway bot in
-`main.py`/`oauth_gateway.py`/`telegram_oauth.py` shares the same built-ins; its GitHub provider is Copilot
-device-flow, and `OAUTH_ENCRYPTION_KEY` should be set on ephemeral hosts.)
+`GITHUB_COPILOT_CLIENT_ID` exist only as optional overrides — retired or wrong-case values left in env
+(the old `...hrengo` / uppercase-`CKXa` Codex ids, the VS Code Copilot app id whose device endpoint 404s)
+are detected and ignored in favour of the built-ins. (The standalone top-level gateway bot in
+`main.py`/`oauth_gateway.py`/`telegram_oauth.py` shares the same built-ins; its `/login` menu offers Codex,
+GitHub Copilot, OpenCode Console and Kilo Gateway — all device-flow — plus Kiro/Hermes marked unavailable
+(Kiro has no third-party OAuth, Hermes has no hosted service). `OAUTH_ENCRYPTION_KEY` should be set on
+ephemeral hosts. Kilo additionally needs this bot reachable at its public domain: Kilo fetches the OAuth
+client metadata document from `<OAUTH_REDIRECT_URI origin>/oauth/client.json` (served by `main.py`) during
+login, so that origin must actually route to the bot.)
 On Railway, set `DATABASE_URL` (Neon/Postgres) or attach a Volume at `/app/data` so settings, skills and MCP servers
 survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (Railway then redeploys).
 
@@ -168,6 +174,8 @@ survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (
 | `API_HOST` | no | leave empty or `0.0.0.0`, never your domain |
 | `DATABASE_URL` | recommended | Neon/Postgres URL: memory, settings, skills and MCP survive redeploys |
 | `GITHUB_TOKEN` | for self-coding | classic token with `repo` scope, so J-Rock can push its own fixes |
+| `OAUTH_REDIRECT_URI` | standalone bot + Kilo | `https://your-domain/oauth/callback` — its origin must reach the standalone bot (Kilo fetches `<origin>/oauth/client.json` at login); a schemeless value is normalized to `https://` |
+| `OAUTH_ENCRYPTION_KEY` | standalone bot tokens | set on ephemeral hosts (Railway without a volume) or stored gateway tokens are lost on redeploy |
 | `TELEGRAM_PROXY`, `SLACK_PROXY`, `BITUNIX_PROXY`, `TELEGRAM_API_URL` | no | leave empty on Railway (they're for Iran/Termux) |
 
 Domain: Railway > Settings > Networking > Custom domain, target port `8080`. Check `https://your-domain/health`:
