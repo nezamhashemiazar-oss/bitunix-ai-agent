@@ -186,6 +186,17 @@ class Agent:
         for f in new.__dataclass_fields__:
             setattr(self.settings, f, getattr(new, f))
         s = self.settings
+        if changed == "LLM_MODEL" and getattr(self, "oauth", None) is not None:
+            # While an OAuth/gateway connection is active, _build_llm prefers the CONNECTION's
+            # model — so a chat-set LLM_MODEL must also update the active connection, otherwise
+            # 'set LLM_MODEL=X' silently does nothing (the bug behind confusion here).
+            try:
+                conn = self._active_oauth_connection()
+                if conn and conn.get("model") != s.llm_model:
+                    conn["model"] = s.llm_model
+                    self.oauth.save(conn)
+            except Exception:
+                pass
         if changed in (None, "DRY_RUN"):
             self.rest.dry_run = s.dry_run
         self.rest.api_key, self.rest.secret_key = s.bitunix_api_key, s.bitunix_secret_key
@@ -355,7 +366,8 @@ class Agent:
                                 "'show my balance' or 'analyze BTCUSDT'. If it keeps happening, switch LLM_PROVIDER/LLM_MODEL in .env.")
                 else:
                     log.exception("llm error")
-                    return _llm_error_text(e, getattr(self.llm, "provider", ""))
+                    return _llm_error_text(e, getattr(self.llm, "provider", ""),
+                                           getattr(self.llm, "base_url", ""), getattr(self.llm, "model", ""))
             if not out["tool_calls"]:
                 textual = _textual_tool_calls(out["content"])
                 if textual:  # some models print tool calls as text instead of calling them: run them anyway
@@ -528,7 +540,7 @@ class Agent:
                     note += f" Brain online: {self.llm.provider} / auto -> {picked}."
                 except Exception as e:  # noqa: BLE001
                     note += f" Auto model not ready yet: {str(e)[:200]}"
-            elif name == "LLM_API_KEY" and self.llm:
+            elif name in ("LLM_API_KEY", "LLM_MODEL") and self.llm:
                 note += f" Brain online: {self.llm.provider} / {self.llm.model}."
             return f"Saved {name} = {mask(name, value) if value else '(removed)'}.{note}"
         low = t.lower()
@@ -541,7 +553,7 @@ class Agent:
         return None
 
 
-def _llm_error_text(e: Exception, provider: str = "") -> str:
+def _llm_error_text(e: Exception, provider: str = "", base_url: str = "", model: str = "") -> str:
     msg = str(e)
     if "oauth connection" in msg.lower() or "could not refresh" in msg.lower():
         return (f"{msg[:300]}\nFix: send 'oauth login {provider or 'codex'}' here (or use the /gateway web page) "
@@ -553,10 +565,18 @@ def _llm_error_text(e: Exception, provider: str = "") -> str:
         return ("The language model provider is rate-limiting (HTTP 429: too many requests per minute). Your key and settings are fine. "
                 "I waited and retried, but it was still busy. Fewer/slower scheduled tasks or a paid plan fixes it.")
     if "LLM HTTP 401" in msg or "LLM HTTP 403" in msg:
+        where = f" It called provider={provider or '?'} base={base_url or '?'} model={model or '?'}" if (base_url or model) else ""
         if provider in ("codex", "copilot"):
             return (f"The {provider} connection was rejected ({msg[:160]}): its login has probably expired. "
-                    f"Send 'oauth login {provider}' here and paste the result back — no .env change needed.")
-        return (f"The language model rejected the key ({msg[:200]}). Check LLM_API_KEY, "
+                    f"Send 'oauth login {provider}' here and paste the result back — no .env change needed.{where}")
+        if provider == "gateway":
+            return (f"The gateway connection was rejected ({msg[:200]}).{where}\n"
+                    "Fix by base URL: ai-gateway.kilo.ai / inference-api.nousresearch.com / opencode.ai = a /login-synced "
+                    "token was rejected (expired/revoked) — log that provider in again via /login. "
+                    "Your own router URL (e.g. 9Router) = the router key stored on that gateway connection is "
+                    "wrong/empty — send 'oauth list' here to see which connection is active (token shown masked), "
+                    "then 'oauth gateway add <base_url> <router-key>' or 'oauth activate <id>'.")
+        return (f"The language model rejected the key ({msg[:200]}).{where} Check LLM_API_KEY, "
                 "or switch to a subscription login: 'oauth login codex' / 'oauth login copilot' (no key needed).")
     return f"The language model returned an error ({type(e).__name__}: {msg[:300]}). Check LLM_PROVIDER / LLM_MODEL / LLM_API_KEY, or 'oauth list' in chat."
 

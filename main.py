@@ -281,17 +281,45 @@ async def _sync_gateway_tokens_to_agent(agent, user_id) -> None:
         active_id = agent.settings.oauth_connection_id or os.getenv("OAUTH_CONNECTION_ID", "")
         active = store.get(active_id) if active_id else (
             agent._active_oauth_connection() if hasattr(agent, "_active_oauth_connection") else None)
+        # Marker = the connection id that was active at the previous sync. It lets a NEW
+        # /login default take over (user just logged that provider in via the menu) without
+        # stealing the brain from a connection the user activated in agent chat since.
+        kv = getattr(agent, "store", None)
+        marker = None
+        try:
+            marker = kv.get("GATEWAY_SYNC_ACTIVE_ID") if kv else None
+        except Exception:
+            marker = None
+
+        def _remember(cid):
+            try:
+                if kv and cid:
+                    kv.set("GATEWAY_SYNC_ACTIVE_ID", cid)
+            except Exception:
+                pass
+
         if active and active.get("id") == target["id"]:
+            _remember(target["id"])
+            return
+        if active is None:
+            agent.activate_connection(target)
+            _remember(target["id"])
             return
         active_synced = False
-        if active:
-            try:
-                aextra = json.loads(active.get("extra") or "{}")
-                active_synced = isinstance(aextra, dict) and bool(aextra.get("synced_from_gateway"))
-            except Exception:
-                active_synced = False
-        if active is None or active_synced:
+        try:
+            aextra = json.loads(active.get("extra") or "{}")
+            active_synced = isinstance(aextra, dict) and bool(aextra.get("synced_from_gateway"))
+        except Exception:
+            active_synced = False
+        if active_synced or (marker and active.get("id") == marker):
+            # Brain was put there by an earlier sync (or by pre-marker syncs) and nobody
+            # changed it in chat since — a new /login default should take over now.
             agent.activate_connection(target)
+            _remember(target["id"])
+        else:
+            # Agent-native brain (e.g. user's own 9Router gateway): adopt it as the marker
+            # so a LATER /login default change can still take over, but don't steal now.
+            _remember(active.get("id"))
     except Exception as e:
         print(f"gateway token sync activation failed: {e}")
 

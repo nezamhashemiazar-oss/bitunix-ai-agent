@@ -222,6 +222,33 @@ async def test_ensure_agent_dedups_concurrent_init(mainmod, monkeypatch):
     assert calls == 1 and r1 is fake and r2 is fake
 
 
+@pytest.mark.asyncio
+async def test_sync_adopts_native_brain_then_follows_new_login_default(mainmod, monkeypatch):
+    """First sync must not steal an agent-native brain (e.g. user's 9Router gateway), but it
+    records it as the marker — so the NEXT /login default change does take over."""
+    uid = 5004
+    kv: dict[str, str] = {}
+    agent = _fake_agent()
+    agent.store = NS(get=lambda k: kv.get(k), set=lambda k, v: kv.__setitem__(k, v))
+    native = agent.oauth.save({"provider": "gateway", "access_token": "router-key",
+                               "base_url": "https://9router.example/v1", "model": "m1", "extra": "{}"})
+    agent.settings.oauth_connection_id = native["id"]
+
+    async def fake_valid(user_id, provider=None):
+        return {"access_token": "cx-at", "refresh_token": "cx-rt", "expires_at": time.time() + 3600} \
+            if provider == "codex" else None
+
+    monkeypatch.setattr(mainmod.oauth, "get_valid_token", fake_valid)
+    monkeypatch.setattr(mainmod.oauth, "_load_all",
+                        lambda: {f"{uid}:default": "codex", f"{uid}:codex": {}})
+    await mainmod._sync_gateway_tokens_to_agent(agent, uid)
+    assert agent.activated == []                                   # not stolen on first sync
+    assert kv.get("GATEWAY_SYNC_ACTIVE_ID") == native["id"]        # adopted as marker
+    await mainmod._sync_gateway_tokens_to_agent(agent, uid)
+    assert agent.activated and agent.activated[-1] != native["id"]  # now the /login default wins
+    assert kv.get("GATEWAY_SYNC_ACTIVE_ID") == agent.activated[-1]
+
+
 # --------------------------------------------------------------------------- chat path
 
 @pytest.mark.asyncio

@@ -346,6 +346,32 @@ async def test_oauth_login_copilot_direct_fallback_from_chat(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_set_llm_model_updates_active_connection_model():
+    """While a connection is active its stored model wins in _build_llm — so
+    'set LLM_MODEL=X' must update that connection or it silently does nothing."""
+    a = _agent()
+    try:
+        conn = a.oauth.save({"provider": "gateway", "access_token": "k",
+                             "base_url": "https://ai-gateway.kilo.ai/api/v1", "model": "kilo-auto/free"})
+        a.activate_connection(conn)
+        assert a.llm.model == "kilo-auto/free"
+        reply = await a._local_command("set LLM_MODEL=TokenHarbor")
+        assert "Saved LLM_MODEL = TokenHarbor" in reply and "Brain online: gateway / TokenHarbor" in reply
+        assert a.llm.model == "TokenHarbor"
+        assert a.oauth.get(conn["id"])["model"] == "TokenHarbor"
+    finally:
+        await a.stop()
+
+
+def test_llm_error_text_401_gateway_names_endpoint_and_model():
+    from bitunix_agent.agent.core import _llm_error_text
+    text = _llm_error_text(RuntimeError('LLM HTTP 401: {"error":"invalid_token","success":false}'),
+                           "gateway", "https://ai-gateway.kilo.ai/api/v1", "kilo-auto/free")
+    assert "ai-gateway.kilo.ai" in text and "kilo-auto/free" in text
+    assert "9Router" in text and "oauth list" in text      # distinguishes kilo-direct vs own-router keys
+
+
+@pytest.mark.asyncio
 async def test_oauth_gateway_add_from_chat():
     a = _agent()
     try:
