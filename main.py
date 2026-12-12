@@ -548,7 +548,7 @@ def _build_tg_app():
     # Standalone OAuth gateway surface (unchanged behavior, now allow-list gated)
     app.add_handler(CommandHandler("login", login_cmd))
     app.add_handler(CommandHandler("codex", codex_cmd))
-    app.add_handler(CallbackQueryHandler(oauth_button_gated, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|opencode_done|kilo_done|hermes_done|codex_device|codex_browser|logout_menu)"))
+    app.add_handler(CallbackQueryHandler(oauth_button_gated, pattern=r"^oauth_(login|models|models_page|back|refresh|pick_model|github_done|codex_done|opencode_done|kilo_done|hermes_done|codex_device|codex_browser|logout_menu)"))
     app.add_handler(CallbackQueryHandler(logout_gated, pattern=r"^oauth_logout:"))
     # Full agent surface (mirrors TelegramInterface commands)
     app.add_handler(CommandHandler("start", start_cmd))

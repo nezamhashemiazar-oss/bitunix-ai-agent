@@ -75,6 +75,41 @@ async def codex_code_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except Exception as e:
         await update.message.reply_text(f"❌ {e}")
 
+MODELS_PAGE_SIZE = 20
+
+
+async def _show_models_page(q, context, user_id, page):
+    """One page of the model picker. The full list (chat-capable entries from the provider's
+    /models endpoint for this token) lives in user_data; provider catalogues run to hundreds
+    (OpenCode 84 chat of 118 total, Nous 412, Kilo 465) — previously silently cut to 20."""
+    models = context.user_data.get("oauth_models") or []
+    default = oauth.get_default_provider(user_id)
+    if not models or not default:
+        await _edit(q, "Session expired — tap **My Models** again.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")]]))
+        return
+    pages = max(1, (len(models) + MODELS_PAGE_SIZE - 1) // MODELS_PAGE_SIZE)
+    page = min(max(0, int(page)), pages - 1)
+    context.user_data["oauth_models_page"] = page
+    start = page * MODELS_PAGE_SIZE
+    shown = models[start:start + MODELS_PAGE_SIZE]
+    kb = []
+    for i, m in enumerate(shown):
+        # callback_data is limited to 64 bytes by Telegram: send the INDEX, not the (long) model name.
+        kb.append([InlineKeyboardButton(f"🤖 {m}"[:60], callback_data=f"oauth_pick_model:{start + i}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"oauth_models_page:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"oauth_models_page:{page + 1}"))
+    if nav:
+        kb.append(nav)
+    kb.append([InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")])
+    text = (f"✦ Models for **{default}** (page {page + 1}/{pages}, {len(models)} chat models):\n\n"
+            + "\n".join(f"• `{m}`" for m in shown))
+    await _edit(q, text, reply_markup=InlineKeyboardMarkup(kb))
+
+
 async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -92,15 +127,15 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not models:
             await q.edit_message_text(f"Logged in to {default}, but could not list models.")
             return
-        shown = models[:20]
-        context.user_data["oauth_models"] = shown
-        kb = []
-        for i, m in enumerate(shown):
-            # callback_data is limited to 64 bytes by Telegram: send the INDEX, not the (long) model name.
-            kb.append([InlineKeyboardButton(f"🤖 {m}"[:60], callback_data=f"oauth_pick_model:{i}")])
-        kb.append([InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")])
-        text = f"✦ Models for **{default}**:\n\n" + "\n".join(f"• `{m}`" for m in shown)
-        await _edit(q, text, reply_markup=InlineKeyboardMarkup(kb))
+        context.user_data["oauth_models"] = models
+        await _show_models_page(q, context, user_id, 0)
+        return
+    if data.startswith("oauth_models_page:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except Exception:
+            page = 0
+        await _show_models_page(q, context, user_id, page)
         return
     if data.startswith("oauth_pick_model:"):
         payload = data.split(":", 1)[1]

@@ -871,6 +871,23 @@ async def get_valid_token(user_id, provider=None):
             return refreshed
     return tok
 
+def _is_chat_model_entry(m) -> bool:
+    """Keep only entries usable as a chat model. Shapes differ per provider: OpenCode marks
+    type=chat/decision/image/video/embedding/…; Nous/Kilo omit type but carry output modalities.
+    Entries with no type/modalities info are kept (older/simple catalogues)."""
+    if not isinstance(m, dict):
+        return True
+    t = m.get("type")
+    if t:
+        return str(t).lower() == "chat"
+    modalities = m.get("modalities") if isinstance(m.get("modalities"), dict) else {}
+    output = modalities.get("output") or (m.get("architecture") or {}).get("output_modalities") \
+        if isinstance(m.get("architecture"), dict) else modalities.get("output")
+    if isinstance(output, (list, tuple)) and output:
+        return "text" in [str(x).lower() for x in output]
+    return True
+
+
 async def list_models_for_provider(user_id, provider):
     tok = await get_valid_token(user_id, provider)
     if not tok:
@@ -902,14 +919,18 @@ async def list_models_for_provider(user_id, provider):
                 data = d.get("data") or d.get("models") or []
                 for m in data:
                     if isinstance(m, dict):
+                        if not _is_chat_model_entry(m):
+                            continue   # embeddings/images/video/decision entries are not chat-usable
                         models.append(m.get("id") or m.get("name") or str(m))
                     else:
                         models.append(str(m))
             elif isinstance(d, list):
                 for m in d:
+                    if isinstance(m, dict) and not _is_chat_model_entry(m):
+                        continue
                     models.append(m.get("id") if isinstance(m, dict) else str(m))
             if models:
-                return models[:50]
+                return models[:1000]
             return ["default (connected)"]
         except Exception as e:
             print(f"list models {provider} failed: {e}")

@@ -465,6 +465,29 @@ async def test_opencode_device_flow_and_refresh_and_models(gwmod, monkeypatch):
     assert refreshed["org_id"] == "org-1"
 
 
+@pytest.mark.asyncio
+async def test_list_models_filters_non_chat_entries(gwmod, monkeypatch):
+    """Catalogues mix chat with image/embedding/video/decision entries (OpenCode: 84 chat of
+    118; jev-* are decision-only). The picker must only offer chat-usable ids, and must not
+    truncate at 50 like before. Entries without type/modalities info are kept (simple shapes)."""
+    gwmod._save_all({"77:opencode": {"access_token": "oc-at", "expires_at": time.time() + 3600},
+                      "77:default": "opencode"})
+    _fake_client(monkeypatch, gwmod, get_map={
+        "inference/v1/models": [FakeResp({"data": [
+            {"id": "big-pickle", "type": "chat"},
+            {"id": "jev-1.13", "type": "decision"},
+            {"id": "gpt-image-2", "type": "image"},
+            {"id": "text-embedding-3-small", "type": "embedding"},
+            {"id": "plain-model"},                                            # no type -> kept
+            {"id": "img-only", "type": "chat", "modalities": {"output": ["image"]}},  # type wins (chat) -> kept per rule
+            {"id": "artembed", "architecture": {"output_modalities": ["embedding"]}},  # no type, non-text output -> dropped
+            {"id": "vision-chat", "architecture": {"output_modalities": ["text", "image"]}},
+        ]})],
+    })
+    models = await gwmod.list_models_for_provider(77, "opencode")
+    assert models == ["big-pickle", "plain-model", "img-only", "vision-chat"]
+
+
 # --------------------------------------------------------------------------- Kilo device flow + unavailable providers
 
 def test_kilo_cimd_document_shape(gwmod, monkeypatch):
@@ -808,6 +831,52 @@ async def test_telegram_hermes_done_shows_waiting(tgmod, gwmod, monkeypatch):
     q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=70), data="oauth_hermes_done")
     await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
     assert "Still waiting" in captured["text"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_models_pagination(tgmod, gwmod, monkeypatch):
+    """Catalogues run to hundreds of models: the picker paginates 20/page with Prev/Next
+    instead of silently truncating at the first 20 (the reported limitation)."""
+    all_models = [f"model-{i:02d}" for i in range(45)]
+    gwmod._save_all({"88:opencode": {"access_token": "oc-at"}, "88:default": "opencode"})
+
+    async def fake_list(user_id, provider):
+        return list(all_models)
+    monkeypatch.setattr(gwmod, "list_models_for_provider", fake_list)
+    ctx = NS(user_data={})
+
+    async def tap(data):
+        captured = {}
+
+        async def answer():
+            pass
+
+        async def edit(text, **kw):
+            captured.update(text=text, **kw)
+        q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=88), data=data)
+        await tgmod.on_oauth_button(NS(callback_query=q), ctx)
+        buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
+        return captured, buttons
+
+    captured, buttons = await tap("oauth_models")
+    assert "page 1/3" in captured["text"] and "45 chat models" in captured["text"]
+    picks = [b.callback_data for b in buttons if (b.callback_data or "").startswith("oauth_pick_model:")]
+    assert picks[0] == "oauth_pick_model:0" and picks[-1] == "oauth_pick_model:19" and len(picks) == 20
+    assert "oauth_models_page:1" in [b.callback_data for b in buttons]
+    assert not any((b.callback_data or "").startswith("oauth_models_page:0") for b in buttons)
+
+    captured, buttons = await tap("oauth_models_page:1")
+    assert "page 2/3" in captured["text"]
+    picks = [b.callback_data for b in buttons if (b.callback_data or "").startswith("oauth_pick_model:")]
+    assert picks[0] == "oauth_pick_model:20" and picks[-1] == "oauth_pick_model:39"
+    assert "oauth_models_page:0" in [b.callback_data for b in buttons]
+    assert "oauth_models_page:2" in [b.callback_data for b in buttons]
+
+    captured, buttons = await tap("oauth_models_page:2")
+    assert "page 3/3" in captured["text"]
+    picks = [b.callback_data for b in buttons if (b.callback_data or "").startswith("oauth_pick_model:")]
+    assert picks == [f"oauth_pick_model:{i}" for i in range(40, 45)]
+    assert not any((b.callback_data or "").startswith("oauth_models_page:3") for b in buttons)
 
 
 @pytest.mark.asyncio
