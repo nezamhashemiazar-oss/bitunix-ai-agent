@@ -133,7 +133,7 @@ def _chunks(text: str, n: int = 4000):
         yield text[i:i + n]
 
 
-async def _sync_gateway_tokens_to_agent(agent, user_id) -> None:
+async def _sync_gateway_tokens_to_agent(agent, user_id, force_default: bool = False) -> None:
     """Mirror standalone-/login tokens (oauth_gateway store) into the agent's connection
     store, refreshing via the gateway logic first, then activate the gateway-default
     provider — unless the active brain is an agent-native connection the user picked
@@ -163,6 +163,16 @@ async def _sync_gateway_tokens_to_agent(agent, user_id) -> None:
         if not tok or not tok.get("access_token"):
             continue
         existing = store.get(fixed_id) if fixed_id else store.latest(agent_prov)
+        if existing and existing.get("access_token") not in (None, "", tok["access_token"]):
+            # A DIFFERENT token for the same provider means the user just logged in again
+            # (e.g. a fresh device code after a 401): drop the old connection's token so the
+            # rejected one is not kept forever (save() only updates by id). Fixed-id
+            # connections (opencode/kilo/hermes) keep their id and get the new token.
+            try:
+                store.delete(existing["id"])
+            except Exception:
+                pass
+            existing = None
         is_default = gw_default == gw_prov
         model = (existing or {}).get("model") or (gw_model if is_default and gw_model else "")
         extra: dict = {"synced_from_gateway": gw_prov}
@@ -311,7 +321,7 @@ async def _sync_gateway_tokens_to_agent(agent, user_id) -> None:
             active_synced = isinstance(aextra, dict) and bool(aextra.get("synced_from_gateway"))
         except Exception:
             active_synced = False
-        if active_synced or (marker and active.get("id") == marker):
+        if force_default or active_synced or (marker and active.get("id") == marker):
             # Brain was put there by an earlier sync (or by pre-marker syncs) and nobody
             # changed it in chat since — a new /login default should take over now.
             agent.activate_connection(target)

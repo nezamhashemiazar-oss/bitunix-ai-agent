@@ -236,10 +236,14 @@ class Agent:
                 c = store.get(cid)
                 return await store.fresh_token(c) if c else ""
 
-            if prov == "gateway":
+            # Always build with a provider the LLM layer KNOWS ("gateway"): an unknown one
+            # (e.g. a provider name stored by another app) is downgraded to "custom", losing the
+            # token_provider and sending a stale stored token. The connection's base URL routes it.
+            llm_prov = prov if prov in ("codex", "copilot", "gateway") else "gateway"
+            if llm_prov == "gateway":
                 return LLM("gateway", conn.get("access_token") or "", conn.get("model") or s.llm_model,
                            conn.get("base_url") or s.llm_base_url, s.llm_temperature, token_provider=fresh)
-            return LLM(prov, conn.get("access_token") or "", conn.get("model") or s.llm_model,
+            return LLM(llm_prov, conn.get("access_token") or "", conn.get("model") or s.llm_model,
                        conn.get("base_url") or None, s.llm_temperature,
                        account_id=conn.get("account_id") or "", token_provider=fresh)
         if s.llm_api_key or s.llm_base_url or normalize_provider(s.llm_provider) in ("codex", "copilot", "gateway"):

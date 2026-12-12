@@ -58,6 +58,13 @@ class FakeStore:
         rows = [r for r in self.rows.values() if r.get("provider") == provider]
         return dict(rows[-1]) if rows else None
 
+    def delete(self, ref):
+        row = self.get(ref)
+        if not row:
+            return False
+        self.rows.pop(row["id"], None)
+        return True
+
 
 def _fake_agent(store=None):
     agent = NS(oauth=store or FakeStore(),
@@ -220,6 +227,27 @@ async def test_ensure_agent_dedups_concurrent_init(mainmod, monkeypatch):
     monkeypatch.setattr(mainmod, "_init_agent", fake_init)
     r1, r2 = await asyncio.gather(mainmod._ensure_agent(), mainmod._ensure_agent())
     assert calls == 1 and r1 is fake and r2 is fake
+
+
+@pytest.mark.asyncio
+async def test_sync_replaces_synced_connection_after_relogin(mainmod, monkeypatch):
+    """Re-login (new token for the same provider) must REPLACE the old synced connection,
+    not keep its rejected token forever (save() only updates by id)."""
+    uid = 5005
+    agent = _fake_agent()
+    # Fixed-id synced connection (opencode/kilo/hermes use fixed ids) holding a rejected token
+    old = agent.oauth.save({"id": "standalone-kilo", "provider": "gateway", "access_token": "kilo-old",
+                            "base_url": "https://ai-gateway.kilo.ai/api/v1", "model": "kilo-auto/free",
+                            "extra": '{"synced_from_gateway": "kilo"}'})
+
+    async def fake_valid(user_id, provider=None):
+        return {"access_token": "kilo-new", "expires_at": time.time() + 3600} if provider == "kilo" else None
+
+    monkeypatch.setattr(mainmod.oauth, "get_valid_token", fake_valid)
+    monkeypatch.setattr(mainmod.oauth, "_load_all", lambda: {f"{uid}:kilo": {}})
+    await mainmod._sync_gateway_tokens_to_agent(agent, uid)
+    new = agent.oauth.get(old["id"])                                # same id, fresh token
+    assert new is not None and new["access_token"] == "kilo-new"
 
 
 @pytest.mark.asyncio
