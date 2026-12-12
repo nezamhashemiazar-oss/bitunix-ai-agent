@@ -134,6 +134,26 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         await _edit(q, "✅ Logged in to GitHub Copilot!\n\nNow pick your default model:", reply_markup=kb)
         return
+    if data == "oauth_hermes_done":
+        try:
+            res = await oauth.poll_hermes_device(user_id)
+        except Exception as e:
+            await _edit(q, f"❌ {e}")
+            return
+        if isinstance(res, dict) and res.get("pending"):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ I've connected Hermes — Connect", callback_data="oauth_hermes_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q, "⏳ Still waiting for the Hermes connection on the Nous Portal. "
+                           "Approve it there, then tap Connect again.", reply_markup=kb)
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 My Models", callback_data="oauth_models")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+        ])
+        await _edit(q, "✅ Logged in to Hermes (Nous Research)!\n\nNow pick your default model:", reply_markup=kb)
+        return
     if data == "oauth_kilo_done":
         try:
             res = await oauth.poll_kilo_device(user_id)
@@ -257,14 +277,35 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "start again with one of the two options above.",
                         reply_markup=kb)
             return
-        if provider in ("kiro", "hermes"):
-            # No dead-domain browser trips: these have no third-party OAuth login (see PROVIDERS notes).
+        if provider == "kiro":
+            # No dead-domain browser trips: Kiro has no third-party OAuth login (see PROVIDERS notes).
             reason = oauth.PROVIDERS[provider].get("unavailable_reason") or f"{oauth.PROVIDERS[provider]['name']} login is unavailable."
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
             ])
             await _edit(q,
                         f"**{oauth.PROVIDERS[provider]['name']} — not available here**\n\n{reason}",
+                        reply_markup=kb)
+            return
+        if provider == "hermes":
+            # Hermes (Nous Research) = DEVICE flow at the Nous Portal (client hermes-cli):
+            # user opens the manage-subscription page, taps Connect Hermes for the shown code,
+            # bot polls and mints an inference agent key server-side.
+            try:
+                verify_url, user_code = await oauth.start_hermes_device(user_id)
+            except Exception as e:
+                await _edit(q, f"❌ Hermes device login could not start: {e}")
+                return
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔐 Open Nous Portal — Connect Hermes", url=verify_url)],
+                [InlineKeyboardButton("✅ I've connected Hermes — Connect", callback_data="oauth_hermes_done")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="oauth_back")],
+            ])
+            await _edit(q,
+                        "**Hermes (Nous Research) Login (device code)**\n\n"
+                        "1. Tap **🔐 Open Nous Portal — Connect Hermes** and sign in to Nous\n"
+                        f"2. Check it shows this code: `{user_code}` — then tap **Connect Hermes** there\n"
+                        "3. Tap **✅ I've connected Hermes — Connect** below",
                         reply_markup=kb)
             return
         if provider == "kilo":

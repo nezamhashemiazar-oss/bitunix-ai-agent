@@ -132,6 +132,8 @@ async def test_sync_opencode_and_kilo_become_gateway_conns(mainmod, monkeypatch)
         "opencode": {"access_token": "oc-at", "refresh_token": "oc-rt", "expires_at": future,
                      "account_id": "u1", "email": "e@x.io", "org_id": "org-1"},
         "kilo": {"access_token": "ki-inf", "refresh_token": "ki-rt", "expires_at": future},
+        "hermes": {"access_token": "agent-key-1", "oauth_access_token": "nous-at-1",
+                   "refresh_token": "nous-rt-1", "expires_at": future, "agent_key_id": "key-1"},
     }
 
     async def fake_valid(user_id, provider=None):
@@ -140,7 +142,7 @@ async def test_sync_opencode_and_kilo_become_gateway_conns(mainmod, monkeypatch)
     monkeypatch.setattr(mainmod.oauth, "get_valid_token", fake_valid)
     monkeypatch.setattr(mainmod.oauth, "_load_all",
                         lambda: {f"{uid}:default": "opencode", f"{uid}:default_model": "big-pickle",
-                                 f"{uid}:opencode": {}, f"{uid}:kilo": {}})
+                                 f"{uid}:opencode": {}, f"{uid}:kilo": {}, f"{uid}:hermes": {}})
     agent = _fake_agent()
     await mainmod._sync_gateway_tokens_to_agent(agent, uid)
     oc = agent.oauth.get("standalone-opencode")
@@ -149,6 +151,9 @@ async def test_sync_opencode_and_kilo_become_gateway_conns(mainmod, monkeypatch)
     ki = agent.oauth.get("standalone-kilo")
     assert ki["provider"] == "gateway" and ki["base_url"] == "https://ai-gateway.kilo.ai/api/v1"
     assert ki["model"] == "kilo-auto/free"
+    he = agent.oauth.get("standalone-hermes")
+    assert he["provider"] == "gateway" and he["base_url"] == "https://inference-api.nousresearch.com/v1"
+    assert he["access_token"] == "agent-key-1" and he["model"] == "upstage/solar-mini-4-5:free"  # hermes fallback (free tier)
     assert agent.activated == ["standalone-opencode"]     # gateway default wins when nothing active
 
 

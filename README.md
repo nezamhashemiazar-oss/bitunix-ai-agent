@@ -152,8 +152,8 @@ clients are built in, exactly like a gateway dashboard's "Add Connection". `CODE
 (the old `...hrengo` / uppercase-`CKXa` Codex ids, the VS Code Copilot app id whose device endpoint 404s)
 are detected and ignored in favour of the built-ins. (The standalone top-level gateway bot in
 `main.py`/`oauth_gateway.py`/`telegram_oauth.py` shares the same built-ins; its `/login` menu offers Codex,
-GitHub Copilot, OpenCode Console and Kilo Gateway — all device-flow — plus Kiro/Hermes marked unavailable
-(Kiro has no third-party OAuth, Hermes has no hosted service). `OAUTH_ENCRYPTION_KEY` should be set on
+GitHub Copilot, OpenCode Console, Kilo Gateway and Hermes (Nous Research) — all device-flow — plus Kiro
+marked unavailable (it has no third-party OAuth outside its own apps). `OAUTH_ENCRYPTION_KEY` should be set on
 ephemeral hosts. Kilo additionally needs this bot reachable at its public domain: Kilo fetches the OAuth
 client metadata document from `<OAUTH_REDIRECT_URI origin>/oauth/client.json` (served by `main.py`) during
 login, so that origin must actually route to the bot.) `main.py` is the merged Railway entrypoint: that same

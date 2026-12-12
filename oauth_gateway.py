@@ -4,6 +4,7 @@ import json
 import time
 import secrets
 import hashlib
+import datetime
 import base64
 import asyncio
 import uuid
@@ -213,6 +214,16 @@ def _opencode_client_id():
 KILO_ISSUER = "https://uts.kiloapps.io"
 KILO_GATEWAY = "https://ai-gateway.kilo.ai"
 KILO_SCOPE = "kilo-gateway:inference"
+
+# Hermes = Nous Research Portal OAuth device flow (Hermes Agent / 9Router nous provider):
+# client_id hermes-cli, scopes inference:invoke + inference:mint_agent_key. After the device
+# poll, mint an inference agent key (POST /api/oauth/agent-key) — inference accepts that key
+# (falling back to the raw access token). The old auth.hermes.ai hosts were NXDOMAIN fiction.
+HERMES_PORTAL = "https://portal.nousresearch.com"
+HERMES_CLIENT_ID_DEFAULT = "hermes-cli"
+HERMES_SCOPE = "inference:invoke inference:mint_agent_key"
+HERMES_INFERENCE_BASE = "https://inference-api.nousresearch.com/v1"
+HERMES_DEFAULT_MODEL = "upstage/solar-mini-4-5:free"   # the free-tier model on the live catalogue
 PUBLIC_BASE_DEFAULT = "https://trad.jrockmachine.dpdns.org"
 
 
@@ -230,6 +241,10 @@ def _public_base_url():
 
 def _kilo_client_id():
     return (os.getenv("KILO_CLIENT_ID", "") or "").strip() or f"{_public_base_url()}/oauth/client.json"
+
+
+def _hermes_client_id():
+    return (os.getenv("HERMES_CLIENT_ID", "") or "").strip() or HERMES_CLIENT_ID_DEFAULT
 
 
 def kilo_client_metadata():
@@ -319,25 +334,22 @@ PROVIDERS = {
                                "Use Codex, GitHub Copilot, OpenCode Console or Kilo here instead."),
     },
     "hermes": {
-        # UNAVAILABLE: no such hosted service exists — auth.hermes.ai and api.hermes.ai are NXDOMAIN
-        # and hermes.ai itself is a parked domain (live-checked). The old entry pointed at invented
-        # hosts; kept only so the menu explains instead of 404ing in the browser.
-        "name": "Hermes",
+        # Hermes (Nous Research) via DEVICE flow at the Nous Portal (live-probed, cf. 9Router nous
+        # provider): POST /api/oauth/device/code {client_id:hermes-cli, scope}, poll /api/oauth/token,
+        # then mint an agent key for inference-api.nousresearch.com/v1.
+        "name": "Hermes (Nous Research)",
         "emoji": "🪽",
-        "auth_url": "",
-        "token_url": "",
-        "client_id": "",
+        "auth_url": HERMES_PORTAL + "/manage-subscription",
+        "token_url": HERMES_PORTAL + "/api/oauth/token",
+        "device_url": HERMES_PORTAL + "/api/oauth/device/code",
+        "agent_key_url": HERMES_PORTAL + "/api/oauth/agent-key",
+        "client_id": _hermes_client_id(),
         "client_secret": "",
-        "scope": "",
-        "api_base": "",
-        "models_url": "",
+        "scope": HERMES_SCOPE,
+        "api_base": HERMES_INFERENCE_BASE,
+        "models_url": HERMES_INFERENCE_BASE + "/models",
         "use_pkce": False,
         "device_flow": True,
-        "unavailable": True,
-        "unavailable_reason": ("Hermes is not available: there is no hosted Hermes API/OAuth service "
-                               "(auth.hermes.ai and api.hermes.ai do not exist). If you meant Hermes "
-                               "models, use them through a gateway such as OpenRouter via the agent's "
-                               "gateway connection instead."),
     },
     "opencode": {
         # OpenCode Console via DEVICE flow (opencode provider/opencode.ts): there is NO
@@ -393,7 +405,7 @@ def start_login(user_id, provider, redirect_uri):
         # does GitHub use the public domain callback below — that registration is theirs, so the domain
         # is correct there. Codex is the opposite: its app is registered ONLY for localhost:1455 (forced
         # just below), and a public-domain redirect is exactly what invalid_authorize_client means.
-        raise RuntimeError("This provider uses device login (start_github_device/start_opencode_device), not a browser redirect")
+        raise RuntimeError("This provider uses device login (its start_*_device flow), not a browser redirect")
     if provider == "codex":
         # The Codex client is registered ONLY for the localhost loopback redirect; sending the bot's
         # public domain here is exactly what produces invalid_authorize_client in the browser.
@@ -564,6 +576,60 @@ async def _exchange_copilot_token(github_token):
     return d if isinstance(d, dict) and d.get("token") else None
 
 
+async def _mint_hermes_agent_key(access_token):
+    """POST /api/oauth/agent-key {min_ttl_seconds:7200} Bearer <oauth access> -> (api_key, key_id, expires_at).
+    Inference accepts the minted key; on any failure return (None, None, None) and callers fall
+    back to the raw access token (exactly 9Router's postExchange)."""
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(PROVIDERS["hermes"]["agent_key_url"], json={"min_ttl_seconds": 7200},
+                             headers={"Accept": "application/json", "Content-Type": "application/json",
+                                      "Authorization": f"Bearer {access_token}"})
+            if r.status_code != 200:
+                return None, None, None
+            d = r.json()
+    except Exception:
+        return None, None, None
+    if not isinstance(d, dict) or not d.get("api_key"):
+        return None, None, None
+    expires_at = None
+    if d.get("expires_in"):
+        expires_at = time.time() + int(d["expires_in"])
+    elif isinstance(d.get("expires_at"), str):
+        try:
+            expires_at = datetime.datetime.fromisoformat(d["expires_at"].replace("Z", "+00:00")).timestamp()
+        except Exception:
+            expires_at = None
+    return d["api_key"], d.get("key_id") or "", expires_at
+
+
+def _hermes_token_data(user_id, d, agent_key, agent_key_id, agent_key_expires):
+    """Stored shape: access_token = what inference accepts (minted agent key, else the raw
+    OAuth access token); oauth_access_token keeps the raw one. Expiry is the sooner of the
+    OAuth access token and the agent key, so refresh (which re-mints) fires in time."""
+    now = time.time()
+    candidates = []
+    if d.get("expires_in"):
+        candidates.append(now + int(d["expires_in"]))
+    if agent_key_expires:
+        candidates.append(float(agent_key_expires))
+    return {
+        "provider": "hermes",
+        "access_token": agent_key or d.get("access_token"),
+        "oauth_access_token": d.get("access_token"),
+        "agent_key_id": agent_key_id or "",
+        "refresh_token": d.get("refresh_token"),
+        "token_type": d.get("token_type", "Bearer"),
+        "expires_at": min(candidates) if candidates else now + 3600,
+        "scope": d.get("scope", HERMES_SCOPE),
+        "id_token": None,
+        "account_id": "",
+        "client_id": _hermes_client_id(),
+        "user_id": user_id,
+        "updated": now,
+    }
+
+
 def _kilo_inference_token(d):
     """Kilo token responses carry issued_tokens[] (one JWT per scope); the gateway needs the
     kilo-gateway:inference one. With only that scope requested it equals the top-level token."""
@@ -623,6 +689,32 @@ async def refresh_token(user_id, provider):
             tok["org_id"] = d["org_id"]
             tok.pop("org_name", None)   # name for the new org is unknown; /api/orgs refetch happens at login
         tok["updated"] = time.time()
+        all_tokens[f"{user_id}:{provider}"] = tok
+        _save_all(all_tokens)
+        return tok
+    if provider == "hermes" and tok.get("refresh_token"):
+        # Nous refresh (9Router refreshNousToken): form grant + x-nous-refresh-token header,
+        # then mint a fresh agent key for the new access token.
+        cfg = PROVIDERS["hermes"]
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(cfg["token_url"], data={
+                "grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+                "client_id": tok.get("client_id") or _hermes_client_id(),
+            }, headers={"Accept": "application/json",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "x-nous-refresh-token": tok["refresh_token"]})
+            try:
+                d = r.json()
+            except Exception:
+                return None
+        if not isinstance(d, dict) or not d.get("access_token"):
+            return None   # invalid_grant etc.: grant is gone — user must reconnect
+        d = dict(d)
+        if not d.get("refresh_token"):
+            d["refresh_token"] = tok["refresh_token"]
+        agent_key, key_id, key_exp = await _mint_hermes_agent_key(d["access_token"])
+        fresh = _hermes_token_data(user_id, d, agent_key, key_id, key_exp)
+        tok.update(fresh)
         all_tokens[f"{user_id}:{provider}"] = tok
         _save_all(all_tokens)
         return tok
@@ -1319,6 +1411,79 @@ async def poll_kilo_device(user_id):
     all_tokens = _load_all()
     all_tokens[f"{user_id}:kilo"] = token_data
     all_tokens[f"{user_id}:default"] = "kilo"
+    _save_all(all_tokens)
+    f.unlink(missing_ok=True)
+    return token_data
+
+
+# ---------------------------------------------------------------- Hermes (Nous Research) device flow
+def _hermes_device_interval(raw) -> float:
+    try:
+        return max(1.0, float(str(raw or 5)))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+async def start_hermes_device(user_id):
+    """Returns (verification_url, user_code). Live shape: verification_uri_complete is
+    https://portal.nousresearch.com/manage-subscription?user_code=... (the page that shows
+    the code + Connect button) — prefer it, absolutized against the portal."""
+    cfg = PROVIDERS["hermes"]
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(cfg["device_url"], data={
+            "client_id": cfg["client_id"], "scope": cfg["scope"],
+        }, headers={"Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if r.status_code != 200 or not isinstance(d, dict) or not d.get("device_code"):
+        raise RuntimeError(f"Hermes device login could not start (HTTP {r.status_code}): {str(d or r.text)[:220]}")
+    (DATA_DIR / f"hermes_device_{user_id}.json").write_text(json.dumps({
+        "device_code": d["device_code"], "user_code": d.get("user_code", ""),
+        "interval": _hermes_device_interval(d.get("interval")), "created": time.time(),
+        "expires_at": time.time() + float(d.get("expires_in") or 600),
+    }))
+    verification = d.get("verification_uri_complete") or d.get("verification_uri") or "/manage-subscription"
+    return urljoin(HERMES_PORTAL + "/", verification), (d.get("user_code") or "")
+
+
+async def poll_hermes_device(user_id):
+    """One poll attempt: {'pending': True} while waiting, token_data when approved (agent key minted)."""
+    f = DATA_DIR / f"hermes_device_{user_id}.json"
+    if not f.exists():
+        raise RuntimeError("No Hermes device login started — tap Hermes in /login first")
+    saved = json.loads(f.read_text())
+    if saved.get("expires_at") and saved["expires_at"] < time.time():
+        f.unlink(missing_ok=True)
+        raise RuntimeError("Hermes device code expired — tap Hermes in /login again")
+    cfg = PROVIDERS["hermes"]
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(cfg["token_url"], data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": saved["device_code"], "client_id": cfg["client_id"],
+        }, headers={"Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if not isinstance(d, dict) or not d.get("access_token"):
+        err = str((d or {}).get("error") or "") if isinstance(d, dict) else ""
+        if err == "authorization_pending":
+            return {"pending": True, "interval": _hermes_device_interval(saved.get("interval"))}
+        if err == "slow_down":
+            return {"pending": True, "interval": _hermes_device_interval(saved.get("interval")) + 5}
+        f.unlink(missing_ok=True)
+        if err in ("access_denied", "expired_token", "invalid_grant"):
+            raise RuntimeError("Hermes device login expired or was denied — tap Hermes in /login again")
+        raise RuntimeError(f"Hermes device login failed (HTTP {r.status_code}): {str(d or r.text)[:220]}")
+    agent_key, key_id, key_exp = await _mint_hermes_agent_key(d["access_token"])
+    token_data = _hermes_token_data(user_id, d, agent_key, key_id, key_exp)
+    all_tokens = _load_all()
+    all_tokens[f"{user_id}:hermes"] = token_data
+    all_tokens[f"{user_id}:default"] = "hermes"
     _save_all(all_tokens)
     f.unlink(missing_ok=True)
     return token_data

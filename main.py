@@ -152,6 +152,7 @@ async def _sync_gateway_tokens_to_agent(agent, user_id) -> None:
         "github": ("copilot", None),
         "opencode": ("gateway", "standalone-opencode"),
         "kilo": ("gateway", "standalone-kilo"),
+        "hermes": ("gateway", "standalone-hermes"),
     }
     for gw_prov, (agent_prov, fixed_id) in plan.items():
         try:
@@ -201,6 +202,16 @@ async def _sync_gateway_tokens_to_agent(agent, user_id) -> None:
                     "account_id": tok.get("account_id") or "",
                     "email": tok.get("email") or "",
                     "base_url": oauth.PROVIDERS["opencode"]["api_base"],
+                    "model": model, "extra": extra}
+        elif gw_prov == "hermes":
+            model = model or oauth.HERMES_DEFAULT_MODEL
+            if tok.get("agent_key_id"):
+                extra["agent_key_id"] = tok["agent_key_id"]
+            conn = {"provider": "gateway", "access_token": tok["access_token"],
+                    "refresh_token": tok.get("refresh_token") or "",
+                    "expires_at": float(tok.get("expires_at") or 0),
+                    "account_id": "", "email": "",
+                    "base_url": oauth.PROVIDERS["hermes"]["api_base"],
                     "model": model, "extra": extra}
         else:  # kilo
             model = model or "kilo-auto/free"
@@ -485,7 +496,7 @@ def _build_tg_app():
     # Standalone OAuth gateway surface (unchanged behavior, now allow-list gated)
     app.add_handler(CommandHandler("login", login_cmd))
     app.add_handler(CommandHandler("codex", codex_cmd))
-    app.add_handler(CallbackQueryHandler(oauth_button_gated, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|opencode_done|kilo_done|codex_device|codex_browser|logout_menu)"))
+    app.add_handler(CallbackQueryHandler(oauth_button_gated, pattern=r"^oauth_(login|models|back|refresh|pick_model|github_done|codex_done|opencode_done|kilo_done|hermes_done|codex_device|codex_browser|logout_menu)"))
     app.add_handler(CallbackQueryHandler(logout_gated, pattern=r"^oauth_logout:"))
     # Full agent surface (mirrors TelegramInterface commands)
     app.add_handler(CommandHandler("start", start_cmd))

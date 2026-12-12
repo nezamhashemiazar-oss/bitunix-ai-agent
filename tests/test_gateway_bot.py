@@ -422,13 +422,61 @@ async def test_kilo_device_flow_and_refresh(gwmod, monkeypatch):
     assert gwmod._load_all()["81:kilo"]["refresh_token"] == "kilo-rt-2"
 
 
-def test_kiro_hermes_are_unavailable_not_dead_browser_flows(gwmod):
-    """Kiro has no third-party OAuth and Hermes has no hosted service: start_login must refuse with
-    the explanation instead of building a URL on a NXDOMAIN host (404/name-error in the browser)."""
-    for prov in ("kiro", "hermes"):
-        assert gwmod.PROVIDERS[prov].get("unavailable") is True
-        with pytest.raises(RuntimeError, match="no|not available|only|does not exist"):
-            gwmod.start_login(5, prov, "https://trad.jrockmachine.dpdns.org/oauth/callback")
+@pytest.mark.asyncio
+async def test_hermes_device_flow_mints_agent_key_and_refresh(gwmod, monkeypatch):
+    """Nous Portal device flow (hermes-cli): poll -> mint agent key via /api/oauth/agent-key and
+    store THAT as the inference credential (raw OAuth token kept alongside); refresh re-mints."""
+    _fake_client(monkeypatch, gwmod, post_map={
+        "oauth/device/code": [FakeResp({
+            "device_code": "dc_1", "user_code": "5CW4-QEJ5",
+            "verification_uri": "https://portal.nousresearch.com/manage-subscription",
+            "verification_uri_complete": "https://portal.nousresearch.com/manage-subscription?user_code=5CW4-QEJ5",
+            "expires_in": 600, "interval": 5})],
+        "api/oauth/token": [
+            FakeResp({"error": "authorization_pending"}, 400),
+            FakeResp({"access_token": "nous-at-1", "refresh_token": "nous-rt-1", "expires_in": 3600,
+                      "scope": "inference:invoke inference:mint_agent_key"}),
+            FakeResp({"access_token": "nous-at-2", "refresh_token": "nous-rt-2", "expires_in": 3600}),
+        ],
+        "oauth/agent-key": [
+            FakeResp({"api_key": "agent-key-1", "key_id": "key-1", "expires_in": 7200}),
+            FakeResp({"api_key": "agent-key-2", "key_id": "key-2", "expires_in": 7200}),
+        ],
+    }, get_map={
+        "inference-api.nousresearch.com/v1/models": [FakeResp({"data": [{"id": "upstage/solar-mini-4-5:free"}]})],
+    })
+    verify_url, user_code = await gwmod.start_hermes_device(83)
+    assert verify_url == "https://portal.nousresearch.com/manage-subscription?user_code=5CW4-QEJ5"
+    assert user_code == "5CW4-QEJ5"
+    sent = [d for _u, d in gwmod._seen_data if isinstance(d, dict)]
+    assert sent[0] == {"client_id": "hermes-cli", "scope": "inference:invoke inference:mint_agent_key"}
+    assert (await gwmod.poll_hermes_device(83)).get("pending") is True
+    tok = await gwmod.poll_hermes_device(83)
+    assert tok["access_token"] == "agent-key-1"           # minted agent key is the inference credential
+    assert tok["oauth_access_token"] == "nous-at-1" and tok["agent_key_id"] == "key-1"
+    assert tok["refresh_token"] == "nous-rt-1"
+    assert gwmod.get_default_provider(83) == "hermes"
+    assert (await gwmod.list_models_for_provider(83, "hermes")) == ["upstage/solar-mini-4-5:free"]
+    # refresh: new OAuth pair + fresh agent key minted from it
+    all_toks = gwmod._load_all()
+    all_toks["83:hermes"]["expires_at"] = time.time() - 10
+    gwmod._save_all(all_toks)
+    refreshed = await gwmod.get_valid_token(83, "hermes")
+    assert refreshed["access_token"] == "agent-key-2" and refreshed["oauth_access_token"] == "nous-at-2"
+    assert refreshed["refresh_token"] == "nous-rt-2" and refreshed["agent_key_id"] == "key-2"
+
+
+def test_kiro_is_unavailable_not_dead_browser_flow(gwmod):
+    """Kiro has no third-party OAuth: start_login must refuse with the explanation instead of
+    building a URL on a NXDOMAIN host (404/name-error in the browser)."""
+    assert gwmod.PROVIDERS["kiro"].get("unavailable") is True
+    with pytest.raises(RuntimeError, match="no|not available|only|does not exist"):
+        gwmod.start_login(5, "kiro", "https://trad.jrockmachine.dpdns.org/oauth/callback")
+    # Hermes is NOT unavailable anymore: real Nous Portal device flow (portal.nousresearch.com).
+    assert not gwmod.PROVIDERS["hermes"].get("unavailable")
+    assert gwmod.PROVIDERS["hermes"]["client_id"] == "hermes-cli"
+    assert gwmod.PROVIDERS["hermes"]["device_url"] == "https://portal.nousresearch.com/api/oauth/device/code"
+    assert gwmod.PROVIDERS["hermes"]["models_url"] == "https://inference-api.nousresearch.com/v1/models"
 
 
 # --------------------------------------------------------------------------- Telegram handlers
@@ -597,9 +645,9 @@ async def test_telegram_kilo_done_shows_waiting(tgmod, gwmod, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_telegram_kiro_hermes_buttons_explain_unavailable(tgmod, gwmod):
-    """Kiro/Hermes menu taps must explain (no URL buttons to dead hosts, no 404 in the browser)."""
-    for pid, needle in (("kiro", "Kiro"), ("hermes", "Hermes")):
+async def test_telegram_kiro_button_explains_unavailable(tgmod, gwmod):
+    """Kiro menu tap must explain (no URL buttons to dead hosts, no 404 in the browser)."""
+    for pid, needle in (("kiro", "Kiro"),):
         captured = {}
 
         async def answer():
@@ -613,6 +661,48 @@ async def test_telegram_kiro_hermes_buttons_explain_unavailable(tgmod, gwmod):
         assert needle in captured["text"] and "not available" in captured["text"]
         buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
         assert all(not b.url for b in buttons)
+
+
+@pytest.mark.asyncio
+async def test_telegram_hermes_button_starts_device_login(tgmod, gwmod, monkeypatch):
+    """Hermes in /login starts the Nous Portal device flow (not the old unavailable dead-end)."""
+    async def fake_start(user_id):
+        return ("https://portal.nousresearch.com/manage-subscription?user_code=5CW4-QEJ5", "5CW4-QEJ5")
+
+    monkeypatch.setattr(gwmod, "start_hermes_device", fake_start)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=70), data="oauth_login:hermes")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "5CW4-QEJ5" in captured["text"]
+    buttons = [b for row in captured["reply_markup"].inline_keyboard for b in row]
+    assert any(b.url and "portal.nousresearch.com" in b.url for b in buttons)
+    assert "oauth_hermes_done" in [b.callback_data for b in buttons if b.callback_data]
+
+
+@pytest.mark.asyncio
+async def test_telegram_hermes_done_shows_waiting(tgmod, gwmod, monkeypatch):
+    async def fake_poll(user_id):
+        return {"pending": True, "interval": 5}
+
+    monkeypatch.setattr(gwmod, "poll_hermes_device", fake_poll)
+    captured = {}
+
+    async def answer():
+        pass
+
+    async def edit(text, **kw):
+        captured.update(text=text, **kw)
+
+    q = NS(answer=answer, edit_message_text=edit, from_user=NS(id=70), data="oauth_hermes_done")
+    await tgmod.on_oauth_button(NS(callback_query=q), NS(user_data={}))
+    assert "Still waiting" in captured["text"]
 
 
 @pytest.mark.asyncio
