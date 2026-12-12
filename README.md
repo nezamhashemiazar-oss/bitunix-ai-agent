@@ -156,7 +156,10 @@ GitHub Copilot, OpenCode Console and Kilo Gateway — all device-flow — plus K
 (Kiro has no third-party OAuth, Hermes has no hosted service). `OAUTH_ENCRYPTION_KEY` should be set on
 ephemeral hosts. Kilo additionally needs this bot reachable at its public domain: Kilo fetches the OAuth
 client metadata document from `<OAUTH_REDIRECT_URI origin>/oauth/client.json` (served by `main.py`) during
-login, so that origin must actually route to the bot.)
+login, so that origin must actually route to the bot.) `main.py` is the merged Railway entrypoint: that same
+process also answers normal chat via the full agent (plain messages, `/status`, `/set`, … — owner-gated like
+the agent bot) and syncs `/login` tokens into the agent before each reply, so run only ONE process per bot
+token (`python main.py` XOR `python -m bitunix_agent`).
 On Railway, set `DATABASE_URL` (Neon/Postgres) or attach a Volume at `/app/data` so settings, skills and MCP servers
 survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (Railway then redeploys).
 
