@@ -185,6 +185,8 @@ async def _sync_gateway_tokens_to_agent_locked(agent, user_id, force_default: bo
             existing = None
         is_default = gw_default == gw_prov
         model = (existing or {}).get("model") or (gw_model if is_default and gw_model else "")
+        if force_default and is_default and gw_model:
+            model = gw_model   # explicit menu pick wins over the connection's stored model
         extra: dict = {"synced_from_gateway": gw_prov}
         if gw_prov == "codex":
             base_url = ("https://api.openai.com/v1" if tok.get("flow") == "dynamic"

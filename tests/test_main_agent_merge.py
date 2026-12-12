@@ -164,6 +164,15 @@ async def test_sync_opencode_and_kilo_become_gateway_conns(mainmod, monkeypatch)
     assert he["provider"] == "gateway" and he["base_url"] == "https://inference-api.nousresearch.com/v1"
     assert he["access_token"] == "agent-key-1" and he["model"] == "upstage/solar-mini-4-5:free"  # hermes fallback (free tier)
     assert agent.activated == ["standalone-opencode"]     # gateway default wins when nothing active
+    # Menu model pick (force_default) overrides the connection's stored model immediately…
+    monkeypatch.setattr(mainmod.oauth, "_load_all",
+                        lambda: {f"{uid}:default": "opencode", f"{uid}:default_model": "mimo-v2.6-flash-free",
+                                 f"{uid}:opencode": {}, f"{uid}:kilo": {}, f"{uid}:hermes": {}})
+    await mainmod._sync_gateway_tokens_to_agent(agent, uid, force_default=True)
+    assert agent.oauth.get("standalone-opencode")["model"] == "mimo-v2.6-flash-free"
+    # …but a plain chat sync keeps it (and would keep a chat-set model over the menu default).
+    await mainmod._sync_gateway_tokens_to_agent(agent, uid)
+    assert agent.oauth.get("standalone-opencode")["model"] == "mimo-v2.6-flash-free"
 
 
 @pytest.mark.asyncio
