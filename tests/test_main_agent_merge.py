@@ -7,6 +7,7 @@ catch-all chat), the owner allow-list gate, gateway->agent token sync for
 codex/github/opencode/kilo (incl. not stealing an agent-native active brain),
 and the chat reply path.
 """
+import asyncio
 import sys
 import time
 from pathlib import Path
@@ -28,6 +29,8 @@ def mainmod(tmp_path, monkeypatch):
         sys.modules.pop(mod, None)
     import main as m
     m._agent = None
+    m._agent_init_task = None
+    m._agent_error = ""
     m._allowed_cache = set()
     m._pending_owner_note = None
     m._tg_ready = False
@@ -194,6 +197,24 @@ async def test_sync_does_not_steal_agent_native_active_brain(mainmod, monkeypatc
     await mainmod._sync_gateway_tokens_to_agent(agent, uid)
     assert agent.oauth.latest("codex") is not None        # synced in…
     assert agent.activated == []                          # …but the chat-picked brain stays active
+
+
+@pytest.mark.asyncio
+async def test_ensure_agent_dedups_concurrent_init(mainmod, monkeypatch):
+    """Background startup + first chat must share ONE init (no double Agent/DB/MCP)."""
+    calls = 0
+    fake = object()
+
+    async def fake_init():
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        mainmod._agent = fake
+        return fake
+
+    monkeypatch.setattr(mainmod, "_init_agent", fake_init)
+    r1, r2 = await asyncio.gather(mainmod._ensure_agent(), mainmod._ensure_agent())
+    assert calls == 1 and r1 is fake and r2 is fake
 
 
 # --------------------------------------------------------------------------- chat path

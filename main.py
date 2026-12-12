@@ -33,6 +33,7 @@ PORT = int(os.getenv("PORT", "8000"))
 _agent = None
 _agent_started = False
 _agent_error = ""
+_agent_init_task = None
 _tg_app = None
 _tg_ready = False
 _allowed_cache: set[str] = set()
@@ -43,11 +44,8 @@ def _env_allowed() -> set[str]:
     return {x.strip() for x in (os.getenv("TELEGRAM_ALLOWED_USER_IDS", "") or "").split(",") if x.strip()}
 
 
-async def _ensure_agent():
-    """Create + start the full agent once (lazily, so /login works even if the agent fails)."""
+async def _init_agent():
     global _agent, _agent_started, _agent_error
-    if _agent is not None:
-        return _agent
     try:
         from bitunix_agent.config import Settings
         from bitunix_agent.extensions.store import apply_overrides
@@ -65,7 +63,11 @@ async def _ensure_agent():
         if not _agent_started:
             _agent_started = True
             try:
-                await agent.start()
+                # Bounded: a slow/hung WS subscribe must never block the web server,
+                # Telegram polling, or /login (that made the merged deploy unhealthy).
+                await asyncio.wait_for(agent.start(), timeout=45)
+            except asyncio.TimeoutError:
+                print("Agent start (WS/monitor/MCP) timed out after 45s, chat still available.")
             except Exception as e:  # chat/LLM does not need the market WS or MCP to answer
                 print(f"Agent start (WS/monitor/MCP) partial failure, chat still available: {e}")
         return agent
@@ -74,6 +76,21 @@ async def _ensure_agent():
         print(f"Agent failed to start ({_agent_error}). /login OAuth menu still works; "
               "cause is usually DB_PATH/DATABASE_URL or LLM settings — see python -m bitunix_agent --check.")
         return None
+
+
+async def _ensure_agent():
+    """Create + start the full agent once, shared across concurrent callers (one init
+    task, shielded so a single chat caller timing out cannot cancel it for everyone)."""
+    global _agent_init_task
+    if _agent is not None:
+        return _agent
+    if _agent_init_task is None or _agent_init_task.done():
+        _agent_init_task = asyncio.create_task(_init_agent())
+    try:
+        await asyncio.shield(_agent_init_task)
+    except Exception:
+        pass
+    return _agent
 
 
 async def _notify_agent(chat_id: str, text: str):
@@ -412,7 +429,8 @@ async def logout_gated(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def health(request):
-    return web.json_response({"ok": True, "providers": list(oauth.PROVIDERS.keys()), "agent": _agent is not None})
+    return web.json_response({"ok": True, "providers": list(oauth.PROVIDERS.keys()),
+                              "agent": _agent is not None, "agent_error": _agent_error or None})
 
 async def kilo_client_metadata(request):
     # Kilo OAuth 2.1 CIMD: Kilo fetches this exact URL (the client_id) before any login flow.
@@ -493,18 +511,18 @@ async def main():
     if not TOKEN:
         print("TELEGRAM_BOT_TOKEN missing!")
         return
-    # Start the agent eagerly (log loudly if it fails) — /login works regardless.
-    await _ensure_agent()
-    if _agent is not None:
-        print("Agent: ready (merged process — chat + /login in one bot).")
+    # Web + Telegram FIRST, agent init in the background: awaiting Agent.start()
+    # (market WS subscriptions etc.) before serving anything made the merged
+    # deploy hang unhealthy, so Railway kept serving the old process.
     tg_app = _build_tg_app()
     await tg_app.initialize()
     await tg_app.bot.delete_webhook(drop_pending_updates=True)
     await tg_app.start()
-    print("Bot started polling (merged: agent chat + /login OAuth menu)...")
     web_task = asyncio.create_task(run_web())
     await tg_app.updater.start_polling(drop_pending_updates=False)
     _tg_ready = True
+    print("Bot started polling (merged: agent chat + /login OAuth menu)...")
+    asyncio.create_task(_ensure_agent())   # logs loudly on failure; chat awaits the same task
     try:
         while True:
             await asyncio.sleep(3600)
