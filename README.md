@@ -159,10 +159,11 @@ and are loaded back at startup, so `/login` logins survive redeploys — provide
 is pinned (otherwise the Neon copies are encrypted with a per-boot file key and become undecryptable).
 Kilo additionally needs this bot reachable at its public domain: Kilo fetches the OAuth
 client metadata document from `<OAUTH_REDIRECT_URI origin>/oauth/client.json` (served by `main.py`) during
-login, so that origin must actually route to the bot.) `main.py` is the merged Railway entrypoint: that same
-process also answers normal chat via the full agent (plain messages, `/status`, `/set`, … — owner-gated like
-the agent bot) and syncs `/login` tokens into the agent before each reply, so run only ONE process per bot
-token (`python main.py` XOR `python -m bitunix_agent`).
+login, so that origin must actually route to the bot.) Deployment runs the agent only
+(`python -m bitunix_agent`, per `Procfile`/`railway.json`): Telegram chat, `/gateway` web login and the
+`oauth login …` chat commands all come from the agent itself. `main.py` remains in the repo as an
+alternative standalone gateway dashboard — do not run it alongside the agent with the same bot token
+(they would fight over updates).
 On Railway, set `DATABASE_URL` (Neon/Postgres) or attach a Volume at `/app/data` so settings, skills and MCP servers
 survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (Railway then redeploys).
 

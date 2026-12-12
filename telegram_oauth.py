@@ -147,18 +147,7 @@ async def on_oauth_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         all_tokens = oauth._load_all()
         all_tokens[f"{user_id}:default_model"] = model
         oauth._save_all(all_tokens)
-        # Apply right away to the running agent too (otherwise it takes effect only
-        # on the NEXT message, when the gateway->agent sync runs before the chat).
-        applied = ""
-        try:
-            import main as _main
-            agent = _main._agent
-            if agent is not None:
-                applied = " (applied to the running agent)"
-                await _main._sync_gateway_tokens_to_agent(agent, user_id, force_default=True)
-        except Exception:
-            pass
-        await _edit(q, f"✅ Default model set to:\n`{model}`{applied}")
+        await _edit(q, f"✅ Default model set to:\n`{model}`")
         return
     if data == "oauth_github_done":
         try:
