@@ -248,8 +248,10 @@ def build_app(agent) -> Starlette:
                 oauth_info["connections"] = [oauth_mod.public_connection(c) for c in agent.oauth.list()]
             except Exception:  # noqa: BLE001
                 pass
+        tg = getattr(agent, "telegram", None)
+        telegram_info = dict(getattr(tg, "status", {}) or {}) if getattr(agent.settings, "telegram_token", "") else {"enabled": False}
         return _json({"ok": True, "dry_run": agent.rest.dry_run, "ws": agent.ws.status(), "keys": agent.settings.has_keys,
-                      "db": db, "oauth": oauth_info})
+                      "db": db, "oauth": oauth_info, "telegram": telegram_info})
 
     async def chat(req: Request):
         b = await _body(req)

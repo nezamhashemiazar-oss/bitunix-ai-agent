@@ -29,6 +29,29 @@ def test_http_api_end_to_end():
         assert c.get("/health").json()["ok"] is True
 
 
+def test_health_exposes_telegram_diagnosis():
+    """/ (health) must show the Telegram interface state, so a silent bot can be
+    diagnosed from outside (ready / last_error / conflict) without server logs."""
+    from types import SimpleNamespace as NS
+    a = Agent(Settings(db_path=":memory:", llm_api_key="", telegram_token="123456:TEST-token-for-telegram-login"))
+    a.telegram = NS(status={"ready": False, "last_error": "Conflict: terminated by other getUpdates",
+                            "conflict": True, "username": ""})
+    with TestClient(build_app(a)) as c:
+        tg = c.get("/").json()["telegram"]
+    assert tg["ready"] is False and tg["conflict"] is True
+    assert "Conflict" in tg["last_error"]
+
+
+def test_telegram_status_tracks_poll_errors():
+    from bitunix_agent.interfaces import telegram_bot as tb
+    iface = tb.TelegramInterface.__new__(tb.TelegramInterface)   # no real Application needed
+    iface.status = {"ready": True, "username": "x", "last_error": "", "last_error_at": 0.0, "conflict": False}
+    iface._last_poll_err = 0.0
+    iface._poll_error(RuntimeError("Conflict: terminated by other getUpdates request"))
+    assert iface.status["conflict"] is True and "Conflict" in iface.status["last_error"]
+    assert iface.status["ready"] is True   # polling keeps retrying; only the error is recorded
+
+
 def test_openai_compatible_endpoint():
     a = Agent(Settings(db_path=":memory:", api_token="tok", llm_api_key=""))
     seen = {}

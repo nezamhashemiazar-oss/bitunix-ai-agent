@@ -34,6 +34,9 @@ class TelegramInterface:
         self._new_owner: str | None = None      # telegram id just claimed as owner (first-ever user), told once in _run/start
         self._last_poll_err = 0.0
         self._task: asyncio.Task | None = None
+        # Exposed at GET / (health) so "bot is silent" can be diagnosed from outside without logs.
+        self.status: dict = {"ready": False, "username": "", "last_error": "", "last_error_at": 0.0,
+                             "conflict": False, "allowed_users": len(self.allowed), "proxy": "", "api_url": ""}
         b = Application.builder().token(token).connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(20)
         b = b.get_updates_connect_timeout(20).get_updates_read_timeout(40)
         # Telegram is filtered in some countries: route it through a proxy (http://, https:// or socks5://)
@@ -46,6 +49,7 @@ class TelegramInterface:
         if api_url:
             b = b.base_url(f"{api_url}/bot").base_file_url(f"{api_url}/file/bot")
         self.proxy, self.api_url = proxy, api_url
+        self.status.update(proxy=proxy or "", api_url=api_url or "")
         self.app = b.build()
         self.app.add_handler(CommandHandler("start", self.start))
         self.app.add_handler(CommandHandler("help", self.start))
@@ -158,6 +162,9 @@ class TelegramInterface:
     def _poll_error(self, e: Exception):
         """Polling errors are retried by the library; print a short, useful line instead of a traceback."""
         now = time.time()
+        name = type(e).__name__
+        is_conflict = name == "Conflict" or "conflict" in str(e).lower() or "terminated by other" in str(e).lower()
+        self.status.update(last_error=f"{name}: {str(e)[:200]}", last_error_at=now, conflict=is_conflict)
         if now - getattr(self, "_last_poll_err", 0) < 60:
             return
         self._last_poll_err = now
@@ -176,10 +183,12 @@ class TelegramInterface:
                 await self.app.updater.start_polling(drop_pending_updates=True, error_callback=self._poll_error)
                 self.ready = True
                 me = self.app.bot.username
+                self.status.update(ready=True, username=me or "", last_error="")
                 print(f"Telegram: connected as @{me}")
                 log.info("telegram polling as @%s", me)
             except Exception as e:
                 name = type(e).__name__
+                self.status.update(ready=False, last_error=f"{name}: {str(e)[:200]}", last_error_at=time.time())
                 if name == "InvalidToken":
                     print("Telegram: TELEGRAM_BOT_TOKEN is wrong (check it with @BotFather). Other interfaces keep running.")
                     return
@@ -198,6 +207,7 @@ class TelegramInterface:
         self._task = asyncio.create_task(self._connect_forever())
 
     async def stop(self):
+        self.status.update(ready=False)
         if self._task and not self._task.done():
             self._task.cancel()
         if not self.ready:

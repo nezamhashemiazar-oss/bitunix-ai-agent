@@ -56,6 +56,7 @@ async def serve(agent: Agent):
         try:
             from .interfaces.telegram_bot import TelegramInterface
             tg = TelegramInterface(agent, settings.telegram_token, settings.telegram_allowed_users)
+            agent.telegram = tg          # read by the / (health) endpoint for diagnosis
             await tg.run(); runners.append(tg)
             print("Telegram: connecting in the background" + (f" via proxy {tg.proxy}" if tg.proxy else ""))
         except Exception as e:  # keep the other interfaces alive
