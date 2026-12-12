@@ -1,6 +1,7 @@
 import os
 import asyncio
 import json
+import signal
 import time
 from urllib.parse import parse_qs, urlparse
 from aiohttp import web
@@ -581,15 +582,33 @@ async def main():
     await tg_app.bot.delete_webhook(drop_pending_updates=True)
     await tg_app.start()
     web_task = asyncio.create_task(run_web())
+    # Durable /login tokens first (Neon read-back) — bounded so a slow DB cannot
+    # hold polling hostage; on timeout the local file cache is used as before.
+    try:
+        await asyncio.wait_for(oauth.bootstrap_tokens_from_neon(), timeout=15)
+    except Exception as e:
+        print(f"OAuth bootstrap from Neon failed/timed out ({e}); using local token file.")
     await tg_app.updater.start_polling(drop_pending_updates=False)
     _tg_ready = True
     print("Bot started polling (merged: agent chat + /login OAuth menu)...")
     asyncio.create_task(_ensure_agent())   # logs loudly on failure; chat awaits the same task
+    stop = asyncio.Event()
     try:
-        while True:
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
+        loop.add_signal_handler(signal.SIGINT, stop.set)
+    except (NotImplementedError, RuntimeError):
+        pass
+    try:
+        while not stop.is_set():
             await asyncio.sleep(3600)
     finally:
         _tg_ready = False
+        try:
+            await oauth._flush_pending_saves()
+        except Exception:
+            pass
+        web_task.cancel()
         await tg_app.updater.stop()
         await tg_app.stop()
         await tg_app.shutdown()

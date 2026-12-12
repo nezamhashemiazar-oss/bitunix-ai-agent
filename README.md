@@ -154,7 +154,10 @@ are detected and ignored in favour of the built-ins. (The standalone top-level g
 `main.py`/`oauth_gateway.py`/`telegram_oauth.py` shares the same built-ins; its `/login` menu offers Codex,
 GitHub Copilot, OpenCode Console, Kilo Gateway and Hermes (Nous Research) — all device-flow — plus Kiro
 marked unavailable (it has no third-party OAuth outside its own apps). `OAUTH_ENCRYPTION_KEY` should be set on
-ephemeral hosts. Kilo additionally needs this bot reachable at its public domain: Kilo fetches the OAuth
+ephemeral hosts. With `DATABASE_URL` set, standalone tokens also persist in Neon (`oauth_tokens` table)
+and are loaded back at startup, so `/login` logins survive redeploys — provided `OAUTH_ENCRYPTION_KEY`
+is pinned (otherwise the Neon copies are encrypted with a per-boot file key and become undecryptable).
+Kilo additionally needs this bot reachable at its public domain: Kilo fetches the OAuth
 client metadata document from `<OAUTH_REDIRECT_URI origin>/oauth/client.json` (served by `main.py`) during
 login, so that origin must actually route to the bot.) `main.py` is the merged Railway entrypoint: that same
 process also answers normal chat via the full agent (plain messages, `/status`, `/set`, … — owner-gated like

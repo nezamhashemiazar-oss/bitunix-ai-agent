@@ -140,6 +140,111 @@ def test_fernet_key_survives_restart(gwmod, tmp_path, monkeypatch):
     assert gwmod._dec(gwmod._enc({"x": 1})) == {"x": 1}
 
 
+# --------------------------------------------------------------------------- Neon token persistence
+
+class _FakePgConn:
+    def __init__(self, rows=None):
+        self.rows = dict(rows or {})
+        self.executed = []
+
+    async def fetch(self, sql):
+        return [{"key": k, "value": v} for k, v in self.rows.items()]
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+        if sql.startswith("DELETE"):
+            self.rows.clear()
+        elif sql.startswith("INSERT"):
+            self.rows[args[0]] = args[1]
+
+    def transaction(self):
+        conn = self
+
+        class _Tx:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *a):
+                return False
+        return _Tx()
+
+
+class _FakePool:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def acquire(self):
+        conn = self._conn
+
+        class _Acq:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *a):
+                return False
+        return _Acq()
+
+
+@pytest.mark.asyncio
+async def test_neon_load_decodes_and_drops_undecryptable(gwmod, monkeypatch):
+    """Read-back (the missing half): Neon rows decode, :default stays plain, and an entry
+    encrypted under a lost key is dropped instead of becoming a phantom {} login."""
+    enc = gwmod._enc({"access_token": "tok-1"})
+    conn = _FakePgConn({"1:codex": enc, "1:default": "codex", "1:github": "gAAAAdeadbeef-not-decryptable"})
+
+    async def fake_pg():
+        return _FakePool(conn)
+    monkeypatch.setattr(gwmod, "_pg", fake_pg)
+    monkeypatch.setattr(gwmod, "DATABASE_URL", "postgresql://x")
+    out = await gwmod._load_neon_all()
+    assert out == {"1:codex": {"access_token": "tok-1"}, "1:default": "codex"}
+
+
+@pytest.mark.asyncio
+async def test_neon_save_is_full_replace_so_logouts_stick(gwmod, monkeypatch):
+    conn = _FakePgConn({"9:codex": "stale", "9:default": "codex"})
+
+    async def fake_pg():
+        return _FakePool(conn)
+    monkeypatch.setattr(gwmod, "_pg", fake_pg)
+    monkeypatch.setattr(gwmod, "DATABASE_URL", "postgresql://x")
+    await gwmod._save_neon({"1:codex": {"access_token": "t"}})   # user 9 logged out: its keys must vanish
+    assert set(conn.rows) == {"1:codex"}
+    assert gwmod._dec(conn.rows["1:codex"]) == {"access_token": "t"}
+    assert conn.executed[0][0].startswith("DELETE")
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_neon_wins_and_migrates_file_when_empty(gwmod, monkeypatch):
+    monkeypatch.setattr(gwmod, "DATABASE_URL", "postgresql://x")
+    saved_all, saved_neon = [], []
+
+    async def fake_save_neon(m):
+        saved_neon.append(dict(m))
+    monkeypatch.setattr(gwmod, "_save_neon", fake_save_neon)
+    monkeypatch.setattr(gwmod, "_save_all", lambda m: saved_all.append(dict(m)))
+
+    async def neon_with():
+        return {"1:codex": {"access_token": "neon-tok"}}
+    monkeypatch.setattr(gwmod, "_load_neon_all", neon_with)
+    monkeypatch.setattr(gwmod, "_load_all", lambda: {"1:codex": {"access_token": "stale-file-tok"}})
+    await gwmod.bootstrap_tokens_from_neon()
+    assert saved_all == [{"1:codex": {"access_token": "neon-tok"}}] and saved_neon == []
+
+    async def neon_empty():
+        return {}
+    monkeypatch.setattr(gwmod, "_load_neon_all", neon_empty)
+    await gwmod.bootstrap_tokens_from_neon()
+    assert saved_neon == [{"1:codex": {"access_token": "stale-file-tok"}}]   # first-migration upload
+
+    async def neon_none():
+        return None
+    monkeypatch.setattr(gwmod, "_load_neon_all", neon_none)
+    saved_all.clear(); saved_neon.clear()
+    await gwmod.bootstrap_tokens_from_neon()
+    assert saved_all == [] and saved_neon == []          # unavailable: file-only, unchanged
+
+
 # --------------------------------------------------------------------------- callback routing
 
 @pytest.mark.asyncio

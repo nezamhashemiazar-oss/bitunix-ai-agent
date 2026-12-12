@@ -100,23 +100,35 @@ def _dec(s):
     except Exception:
         return {}
 
+def _decode_token_map(raw):
+    """Decode a stored {key: encrypted-or-plain} map. Entries encrypted under a lost key
+    (gAAAA… that no longer decrypts) are DROPPED — returning {} for them made the menu
+    show a phantom logged-in provider with an empty token."""
+    out = {}
+    for k, v in (raw or {}).items():
+        if k.endswith(":default") or k.endswith(":default_model"):
+            out[k] = v
+        elif isinstance(v, str):
+            dec = _dec(v)
+            if not dec and v.startswith("gAAAA"):
+                continue
+            out[k] = dec
+        else:
+            out[k] = v
+    return out
+
+
 def _load_all():
     f = DATA_DIR / "tokens.json"
     if not f.exists():
         return {}
     try:
-        raw = json.loads(f.read_text())
-        out = {}
-        for k, v in raw.items():
-            if k.endswith(":default") or k.endswith(":default_model"):
-                out[k] = v
-            elif isinstance(v, str):
-                out[k] = _dec(v)
-            else:
-                out[k] = v
-        return out
+        return _decode_token_map(json.loads(f.read_text()))
     except Exception:
         return {}
+
+_save_tasks: set = set()
+
 
 def _save_all(all_tokens):
     f = DATA_DIR / "tokens.json"
@@ -130,25 +142,88 @@ def _save_all(all_tokens):
     try:
         loop = asyncio.get_running_loop()
         if loop.is_running():
-            asyncio.create_task(_save_neon(all_tokens))
+            task = asyncio.create_task(_save_neon(all_tokens))
+            _save_tasks.add(task)
+            task.add_done_callback(_save_tasks.discard)
     except Exception:
         pass
 
+
+async def _flush_pending_saves(timeout: float = 10.0):
+    """Await fire-and-forget Neon saves (called on shutdown so a redeploy right after a
+    login cannot lose the token that only made it to the local file)."""
+    if not _save_tasks:
+        return
+    try:
+        await asyncio.wait_for(asyncio.gather(*list(_save_tasks), return_exceptions=True), timeout=timeout)
+    except Exception as e:
+        print(f"OAuth: flushing Neon saves timed out/failed: {e}")
+
+
 async def _save_neon(all_tokens):
+    """Full-replace the Neon table with the current map (delete-then-insert in one
+    transaction) so logouts/deletions also stick — upsert-only left deleted keys
+    in Neon to be resurrected on the next read-back."""
     pool = await _pg()
     if not pool:
         return
     try:
         async with pool.acquire() as c:
-            for k, v in all_tokens.items():
-                val = v if isinstance(v, str) else _enc(v)
-                await c.execute(
-                    "INSERT INTO oauth_tokens(key, value) VALUES($1,$2) "
-                    "ON CONFLICT(key) DO UPDATE SET value=$2, updated=NOW()",
-                    k, val,
-                )
+            async with c.transaction():
+                await c.execute("DELETE FROM oauth_tokens")
+                for k, v in all_tokens.items():
+                    val = v if isinstance(v, str) else _enc(v)
+                    await c.execute(
+                        "INSERT INTO oauth_tokens(key, value) VALUES($1,$2) "
+                        "ON CONFLICT(key) DO UPDATE SET value=$2, updated=NOW()",
+                        k, val,
+                    )
     except Exception as e:
         print(f"Neon save failed: {e}")
+
+
+async def _load_neon_all():
+    """None = Neon not configured/unavailable; dict (possibly {}) = the stored map.
+    This read-back is what was missing: Neon was write-only, so every redeploy on an
+    ephemeral filesystem 'reset' all /login logins despite DATABASE_URL being set."""
+    if not DATABASE_URL:
+        return None
+    pool = await _pg()
+    if not pool:
+        return None
+    try:
+        async with pool.acquire() as c:
+            rows = await c.fetch("SELECT key, value FROM oauth_tokens")
+        return _decode_token_map({r["key"]: r["value"] for r in rows})
+    except Exception as e:
+        print(f"Neon load failed, using local file: {e}")
+        return None
+
+
+async def bootstrap_tokens_from_neon():
+    """Startup reconciliation: with DATABASE_URL set, Neon is the durable store and the
+    local tokens.json only a cache. Neon non-empty wins (written back to the cache file);
+    Neon empty + file present = first migration (upload). Requires a PINNED
+    OAUTH_ENCRYPTION_KEY on ephemeral hosts — otherwise Neon copies were encrypted
+    with a per-boot file key and are undecryptable (dropped by _decode_token_map)."""
+    if not DATABASE_URL:
+        return
+    if not (os.getenv("OAUTH_ENCRYPTION_KEY", "") or "").strip():
+        print("OAuth WARNING: DATABASE_URL is set (Neon token store) but OAUTH_ENCRYPTION_KEY is not. "
+              "Tokens in Neon are encrypted with DATA_DIR/.fernet_key; if DATA_DIR is ephemeral that "
+              "file dies on redeploy and the Neon copies become undecryptable. Set OAUTH_ENCRYPTION_KEY "
+              "(see .env.example) and/or put DATA_DIR on a volume.")
+    neon = await _load_neon_all()
+    if neon is None:
+        return
+    if neon:
+        _save_all(neon)
+        print(f"OAuth: loaded {len(neon)} token entr{'y' if len(neon) == 1 else 'ies'} from Neon (durable store).")
+        return
+    file_all = _load_all()
+    if file_all:
+        await _save_neon(file_all)
+        print(f"OAuth: uploaded {len(file_all)} token entries from the local file to Neon (first migration).")
 
 # Built-in PUBLIC OAuth client ids (the same trick every gateway dashboard uses for "Add Connection" /
 # "Sign in with X": the official apps ship their client id in the binary, so the user never puts one in .env).
