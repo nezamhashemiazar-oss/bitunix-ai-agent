@@ -6,7 +6,7 @@ import httpx
 from bitunix_agent.agent import llm as llm_mod
 from bitunix_agent.agent.llm import LLM
 
-PROBE_MAX_TOKENS = 64   # enough room for a tool call; a real call uses 4096
+PROBE_MAX_TOKENS = 512   # matches llm._PROBE_MAX_TOKENS
 
 
 def _patch(monkeypatch, handler):
@@ -189,3 +189,64 @@ def test_auto_switches_on_timeout(monkeypatch):
     l = LLM("custom", "k", "auto", "https://x.test/v1")
     r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
     assert l.model == "fast" and "fast" in r["content"]
+
+
+def test_auto_switches_on_too_large_and_comes_back_soon(monkeypatch):
+    """A router's 503 wrapping an upstream 413 (request bigger than the model's tokens-per-minute) used to
+    fail the reply. Now the next model answers, and the first one is only skipped for a minute."""
+    import time
+
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "small"}, {"id": "big"}]})
+        m = json.loads(req.content)["model"]
+        if m == "auto":
+            return httpx.Response(404, json={"error": {"code": "model_not_found"}})
+        if m == "small" and json.loads(req.content).get("max_tokens") != PROBE_MAX_TOKENS:
+            return httpx.Response(503, json={"error": {"message": "[groq/small] [413]: Request too large ... tokens per minute (TPM)"}})
+        return _answered(m, req)
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "big" and "big" in r["content"]
+    assert l._bad_until["small"] - time.time() <= 61
+
+
+def test_auto_switches_on_plain_400(monkeypatch):
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "picky"}, {"id": "fine"}]})
+        m = json.loads(req.content)["model"]
+        if m == "auto":
+            return httpx.Response(404, json={"error": {"code": "model_not_found"}})
+        if m == "picky" and json.loads(req.content).get("max_tokens") != PROBE_MAX_TOKENS:
+            return httpx.Response(400, json={"error": {"message": "tool schema rejected"}})
+        return _answered(m, req)
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "fine" and "fine" in r["content"]
+
+
+def test_probe_retries_plain_when_required_is_rejected(monkeypatch):
+    """Some endpoints 400 on tool_choice="required" but call tools fine: that model must not be marked broken."""
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "strictless"}]})
+        p = json.loads(req.content)
+        if p["model"] == "auto":
+            return httpx.Response(404, json={"error": {"code": "model_not_found"}})
+        if p.get("tool_choice") == "required":
+            return httpx.Response(400, json={"error": {"message": "tool_choice required is not supported"}})
+        if p.get("tools") and p.get("tool_choice") == "auto" and "ping" in json.dumps(p["tools"]):
+            return _tool_call(p["model"])
+        return _ok(p["model"])
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "strictless"
+
+
+def test_probe_leaves_room_for_reasoning_models():
+    from bitunix_agent.agent.llm import _PROBE_MAX_TOKENS
+    assert _PROBE_MAX_TOKENS >= 256

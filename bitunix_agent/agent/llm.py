@@ -32,7 +32,13 @@ _SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "im
          "guard", "rerank", "orpheus", "safeguard", "ocr", "video")
 # errors that mean "this model can't serve us" (gone, not allowed, out of quota): try the next one
 _MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
-               "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
+               "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints",
+               "too large", "context", "rate limit", "rate_limit", "tokens per minute", "unreadable body")
+# errors that clear by themselves within a minute (per-minute limits, a request too big for this model's TPM):
+# skip the model only briefly instead of for the full cooldown
+_SHORT_ERRS = ("http 429", "[429]", "rate limit", "rate_limit", "tokens per minute", "too large", "[413]", "http 413",
+               "timeout/network")
+_PROBE_MAX_TOKENS = 512   # reasoning models (gpt-oss, qwen3, r1...) think first: 64 tokens was too few for the tool call
 
 
 # Common names people type for LLM_PROVIDER that are really an OpenAI-compatible endpoint.
@@ -166,12 +172,15 @@ class LLM:
         first = [i for p in prefer for i in ids if p in i.lower()]
         return list(dict.fromkeys(first + ids))
 
-    def _mark_bad(self, mid: str) -> None:
-        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves."""
+    def _mark_bad(self, mid: str, err: str = "") -> None:
+        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600). A per-minute limit or a request that was
+        too big only skips it for LLM_AUTO_SHORT_COOLDOWN_SEC (default 60), so a good model isn't lost for 10 min."""
+        short = any(x in (err or "").lower() for x in _SHORT_ERRS)
+        name, default = ("LLM_AUTO_SHORT_COOLDOWN_SEC", 60.0) if short else ("LLM_AUTO_COOLDOWN_SEC", 600.0)
         try:
-            cd = float(os.getenv("LLM_AUTO_COOLDOWN_SEC", "600"))
+            cd = float(os.getenv(name, "") or default)
         except ValueError:
-            cd = 600.0
+            cd = default
         self._bad_until[mid] = time.time() + cd
 
     async def pick_model(self) -> str:
@@ -191,38 +200,53 @@ class LLM:
         probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
                                                         "parameters": {"type": "object", "properties": {}}}}]
         last = ""
-        for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
+        for mid in ids[:self._max_tries()]:
             try:
-                self._probing = True
-                out = await self.client.chat.completions.create(
-                    model=mid,
-                    messages=[{"role": "user", "content": "Call the ping function now. It takes no arguments."}],
-                    tools=probe_tool,
-                    tool_choice="required",
-                    max_tokens=64,
-                )
-                self._probing = False
+                out = await self._probe(mid, probe_tool)
                 if not _probe_called_a_tool(out):
                     # 200 with plain text: the endpoint ignored `tools`. Such a model can chat but cannot run
                     # the agent - no tool would ever execute, so it answers data questions from imagination.
                     last = "answered without calling the probe tool (the endpoint ignores `tools`)"
-                    self._mark_bad(mid)
+                    self._mark_bad(mid, last)
                     log.warning("LLM auto model: %s %s; skipping", mid, last)
                     continue
                 self.model = mid
                 log.info("LLM auto model -> %s", mid)
                 return mid
             except Exception as e:  # noqa: BLE001
-                self._probing = False
-                last = str(e)[:200]
-                self._mark_bad(mid)
-                log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
+                last = str(e)[:300]
+                self._mark_bad(mid, last)
+                log.warning("LLM auto model: %s failed (%s)", mid, last[:160])
         raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
+
+    def _max_tries(self) -> int:
+        try:
+            return max(1, int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15)))
+        except ValueError:
+            return 15
+
+    async def _probe(self, mid: str, probe_tool: list[dict]):
+        """Ask one model to call a tool. Some endpoints reject tool_choice="required" or max_tokens with a 400
+        even though the model calls tools fine - retry once in the plain form before calling the model broken."""
+        self._probing = True
+        try:
+            msgs = [{"role": "user", "content": "Call the ping function now. It takes no arguments."}]
+            try:
+                return await self.client.chat.completions.create(
+                    model=mid, messages=msgs, tools=probe_tool, tool_choice="required", max_tokens=_PROBE_MAX_TOKENS)
+            except RuntimeError as e:
+                if "http 400" not in str(e).lower() and "http 422" not in str(e).lower():
+                    raise
+                log.info("LLM auto model: %s rejected the strict probe (%s); retrying plain", mid, str(e)[:120])
+                return await self.client.chat.completions.create(model=mid, messages=msgs, tools=probe_tool,
+                                                                 tool_choice="auto")
+        finally:
+            self._probing = False
 
     async def _openai(self, system, messages, tools):
         if not self.auto:
             return await self._openai_once(system, messages, tools)
-        for _ in range(5):
+        for _ in range(self._max_tries()):
             if not self.model:
                 if self._pick_lock is None:
                     self._pick_lock = asyncio.Lock()
@@ -233,11 +257,12 @@ class LLM:
                 return await self._openai_once(system, messages, tools)
             except RuntimeError as e:
                 low = str(e).lower()
-                if not any(x in low for x in _MODEL_ERRS) and not any(
-                        f"http {c}" in low for c in ("401", "402", "403", "404", "429", "500", "502", "503", "504", "530")):
+                # any HTTP error from the endpoint is this model's problem (a router wraps the upstream's 413/429
+                # inside its own 4xx/5xx): move to the next model instead of failing the whole request
+                if "llm http" not in low and not any(x in low for x in _MODEL_ERRS):
                     raise
-                log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
-                self._mark_bad(self.model)
+                log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:160])
+                self._mark_bad(self.model, low)
                 self.model = ""
         raise RuntimeError("LLM auto model: several models failed in a row")
 
