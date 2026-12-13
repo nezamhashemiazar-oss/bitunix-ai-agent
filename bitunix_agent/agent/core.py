@@ -124,8 +124,16 @@ class Agent:
         self.custom_tools.load_all()
         self.executor = ToolExecutor(self.tools, self.services)
         self.services.executor = self.executor
-        self.llm = LLM(settings.llm_provider, settings.llm_api_key, settings.llm_model, settings.llm_base_url, settings.llm_temperature) \
-            if settings.llm_api_key else None
+        # A bad LLM setting must not crash the whole bot: start without the LLM so Telegram
+        # "/set LLM_...=...", /settings and /restart still work to fix it.
+        try:
+            self.llm = LLM(settings.llm_provider, settings.llm_api_key, settings.llm_model, settings.llm_base_url,
+                           settings.llm_temperature) if settings.llm_api_key else None
+            self.llm_error = None
+        except Exception as e:
+            log.error("LLM settings invalid, starting without the LLM: %s", e)
+            self.llm = None
+            self.llm_error = str(e)
         self.notifiers: list = []
         self.monitor = Monitor(self.engine, self.db, self._notify, self.chat)
         self._locks: dict[str, asyncio.Lock] = {}
@@ -180,9 +188,11 @@ class Agent:
         if changed is None or (changed or "").startswith("LLM_"):
             try:
                 self.llm = LLM(s.llm_provider, s.llm_api_key, s.llm_model, s.llm_base_url, s.llm_temperature) if s.llm_api_key else None
+                self.llm_error = None
             except Exception as e:
                 log.warning("LLM settings invalid: %s", e)
                 self.llm = None
+                self.llm_error = str(e)
                 return str(e)
         return None
 
@@ -238,7 +248,9 @@ class Agent:
         if local is not None:
             return local
         if not self.llm:
-            return ("I need a brain first. Send these here (one per message):\n"
+            err = getattr(self, "llm_error", None)
+            return ((f"LLM setting error: {err}\n\n" if err else "") +
+                    "I need a brain first. Send these here (one per message):\n"
                     "set LLM_PROVIDER=deepseek   (or openai, anthropic, openrouter, dashscope, custom)\n"
                     "set LLM_API_KEY=your-key\n"
                     "set LLM_MODEL=deepseek-chat   (optional)\n"

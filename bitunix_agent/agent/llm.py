@@ -35,11 +35,44 @@ _MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exis
                "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
 
 
+# Common names people type for LLM_PROVIDER that are really an OpenAI-compatible endpoint.
+PROVIDER_ALIASES = {
+    "groq": ("custom", "https://api.groq.com/openai/v1"),
+    "claude": ("anthropic", None),
+    "qwen": ("dashscope", None),
+    "alibaba": ("dashscope", None),
+    "openai-compatible": ("custom", None),
+    "openai_compatible": ("custom", None),
+    "compatible": ("custom", None),
+}
+
+
+def normalize_provider(provider: str | None, base_url: str | None) -> tuple[str, str | None]:
+    """Turn whatever was typed for LLM_PROVIDER into a known provider instead of crashing the bot.
+
+    Strips spaces/quotes and case, maps aliases (groq -> custom + Groq URL), and treats an unknown name
+    as 'custom' when LLM_BASE_URL is set. Empty means openai (or custom when a base URL is set).
+    Only an unknown name with no base URL is an error, because there is nowhere to send requests.
+    """
+    p = str(provider or "").strip().strip("'\"").strip().lower()
+    url = (base_url or "").strip().strip("'\"").strip() or None
+    if not p:
+        return ("custom" if url else "openai"), url
+    if p in PROVIDERS:
+        return p, url
+    if p in PROVIDER_ALIASES:
+        mapped, default_url = PROVIDER_ALIASES[p]
+        return mapped, url or default_url
+    if url:
+        log.warning("LLM_PROVIDER=%r is not a known provider; using it as 'custom' with LLM_BASE_URL", provider)
+        return "custom", url
+    raise ValueError(f"LLM_PROVIDER={provider!r} is not known. Use one of {list(PROVIDERS)}, "
+                     "or set LLM_BASE_URL (any OpenAI-compatible URL) with LLM_PROVIDER=custom")
+
+
 class LLM:
     def __init__(self, provider: str, api_key: str, model: str = "", base_url: str | None = None, temperature: float = 0.2):
-        provider = provider.lower()
-        if provider not in PROVIDERS:
-            raise ValueError(f"LLM_PROVIDER must be one of {list(PROVIDERS)}")
+        provider, base_url = normalize_provider(provider, base_url)
         self.provider = provider
         # LLM_MODEL=auto (or AutoSetModelByKey): read the endpoint's /models with this key and use the first
         # model that answers a tool call; on a model/quota error it moves to the next one by itself.
