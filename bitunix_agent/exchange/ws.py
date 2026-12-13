@@ -21,7 +21,7 @@ from typing import Any, Awaitable, Callable
 
 import websockets
 
-from .constants import (TPSL_EVENT_STATUS_MEANING, WS_KLINE_CHANNELS, WS_MAX_CHANNELS_PER_CONNECTION,
+from .constants import (INTERVAL_MS, TPSL_EVENT_STATUS_MEANING, WS_KLINE_CHANNELS, WS_MAX_CHANNELS_PER_CONNECTION,
                         WS_MAX_MESSAGES_PER_SEC, WS_PRIVATE_URL, WS_PUBLIC_CHANNELS, WS_PUBLIC_URL, ws_kline_channel)
 from .signing import ws_login_args
 
@@ -218,6 +218,40 @@ class BitunixWS:
 
     async def subscribe_kline(self, symbol: str, interval: str, price_type: str = "market"):
         await self.subscribe(symbol, ws_kline_channel(interval, price_type))
+
+    def live_kline(self, symbol: str, interval: str, price_type: str = "market") -> dict | None:
+        """The forming candle pushed over WebSocket (None until the first push)."""
+        k = self.klines.get((symbol.upper(), ws_kline_channel(interval, price_type)))
+        if not k or k.get("c") in (None, ""):
+            return None
+        ts = k.get("ts")
+        ms = INTERVAL_MS.get(interval)
+        try:
+            t = int(ts)
+        except (TypeError, ValueError):
+            t = None
+        return {"time": t - t % ms if t is not None and ms else t, "open": k.get("o"), "high": k.get("h"),
+                "low": k.get("l"), "close": k.get("c"), "baseVol": k.get("b") or "0", "quoteVol": k.get("q"),
+                "ts": ts, "source": "ws"}
+
+    async def wait_live_kline(self, symbol: str, interval: str, price_type: str = "market",
+                              timeout: float = 1.0) -> dict | None:
+        """Subscribe the kline channel and wait for a fresh forming candle (the exchange pushes a snapshot at once)."""
+        await self.subscribe_kline(symbol, interval, price_type)
+        ms = INTERVAL_MS.get(interval, 60_000)
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            k = self.live_kline(symbol, interval, price_type)
+            if k:
+                try:
+                    fresh = k.get("ts") is None or (time.time() * 1000 - int(k["ts"])) <= max(2 * ms, 5_000)
+                except (TypeError, ValueError):
+                    fresh = True
+                if fresh:
+                    return k
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.1)
 
     async def unsubscribe(self, symbol: str, ch: str):
         key = (symbol.upper(), ch)

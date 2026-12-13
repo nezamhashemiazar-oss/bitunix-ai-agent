@@ -21,6 +21,7 @@ class FakeExchange:
         self.positions = []
         self.posted = []   # (path, body)
         self.tpsl = []
+        self.klines = []
         self.reject_first_close = None
 
     def ok(self, data):
@@ -41,6 +42,8 @@ class FakeExchange:
                              "quoteVol": "1", "baseVol": "1", "high": "61000", "low": "58000"}])
         if p.endswith("/market/depth"):
             return self.ok({"asks": [["60000.1", "1"]], "bids": [["60000", "2"]]})
+        if p.endswith("/market/kline"):
+            return self.ok(self.klines)
         if p.endswith("/position/get_position_tiers"):
             return self.ok([{"symbol": "BTCUSDT", "level": 1, "startValue": "0", "endValue": "100000", "leverage": 200, "maintenanceMarginRate": "0.003"}])
         if p == "/api/v1/futures/account":

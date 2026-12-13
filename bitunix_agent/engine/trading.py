@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import time
 from decimal import Decimal
 from typing import Any
 
 from ..config import Settings
+from ..exchange.constants import INTERVAL_MS
 from ..exchange.errors import BitunixAPIError
 from ..exchange.rest import BitunixREST
 from ..exchange.symbols import D, SymbolCache, normalize_symbol
@@ -29,6 +32,21 @@ log = logging.getLogger("bitunix.engine")
 
 LONG_ALIASES = {"LONG", "BUY", "BULL", "UP", "L"}
 SHORT_ALIASES = {"SHORT", "SELL", "BEAR", "DOWN", "S"}
+DEFAULT_INTERVALS = "1m,3m,5m,15m"   # overridable: `set ANALYSIS_INTERVALS=...` or the intervals argument
+
+
+def parse_intervals(intervals: Any = None) -> tuple[str, ...]:
+    """'1m,5m' or ['1m','5m'] -> validated unique tuple. None/'' reads ANALYSIS_INTERVALS."""
+    if intervals is None or intervals == "":
+        intervals = os.getenv("ANALYSIS_INTERVALS", DEFAULT_INTERVALS)
+    if isinstance(intervals, str):
+        items = [x.strip() for x in intervals.replace(";", ",").split(",") if x.strip()]
+    else:
+        items = [str(x).strip() for x in intervals if str(x).strip()]
+    bad = [i for i in items if i not in INTERVAL_MS]
+    if bad:
+        raise ValueError(f"unknown interval(s) {bad}; use one of {list(INTERVAL_MS)}")
+    return tuple(dict.fromkeys(items)) or tuple(DEFAULT_INTERVALS.split(","))
 
 
 def direction(x: str) -> str:
@@ -56,6 +74,7 @@ class TradingEngine:
         self.s = settings
         self.symbols = SymbolCache(rest)
         self.risk = risk or RiskManager(settings)
+        self._kline_lock = asyncio.Lock()   # WS keeps one kline interval per symbol: serialize live-candle reads
 
     # ------------------------------------------------------------------ reads
     async def account(self) -> dict:
@@ -124,17 +143,51 @@ class TradingEngine:
                       "priceProtectScope": str(rules.price_protect_scope), "symbolStatus": rules.symbol_status, "isApiSupported": rules.is_api_supported},
         }
 
-    async def technical_analysis(self, symbol: str, interval: str = "1h", limit: int = 200, kline_type: str = "LAST_PRICE") -> dict:
+    async def live_candle(self, symbol: str, interval: str, kline_type: str = "LAST_PRICE",
+                          last_closed: dict | None = None) -> dict | None:
+        """The candle still forming: WebSocket kline (last price by default), else built from the live price."""
+        symbol = normalize_symbol(symbol)
+        mark = str(kline_type).upper().startswith("MARK")
+        price_type = "mark" if mark else "market"
+        if self.ws is not None:
+            try:
+                async with self._kline_lock:
+                    k = await self.ws.wait_live_kline(symbol, interval, price_type)
+                if k:
+                    return k
+            except Exception as e:
+                log.debug("live kline %s %s: %s", symbol, interval, e)
+        try:
+            price = float(await (self.mark_price(symbol) if mark else self.last_price(symbol)))
+        except Exception:
+            return None
+        prev = float(last_closed["close"]) if last_closed else price
+        ms = INTERVAL_MS.get(interval, 60_000)
+        now_ms = int(time.time() * 1000)
+        return {"time": now_ms - now_ms % ms, "open": prev, "high": max(prev, price), "low": min(prev, price),
+                "close": price, "baseVol": 0, "source": "synthetic"}
+
+    async def technical_analysis(self, symbol: str, interval: str = "5m", limit: int = 200, kline_type: str = "LAST_PRICE") -> dict:
         symbol = normalize_symbol(symbol)
         candles = await self.rest.get_kline(symbol=symbol, interval=interval, limit=min(limit, 200), type=kline_type)
         out = indicators.summarize(candles)
-        out.update({"symbol": symbol, "interval": interval, "first_open_time": candles[0]["time"] if candles else None,
+        live = await self.live_candle(symbol, interval, kline_type, last_closed=candles[-1] if candles else None)
+        out.update({"symbol": symbol, "interval": interval, "kline_type": kline_type,
+                    "live_candle": live, "live_price": live.get("close") if live else None,
+                    "live_summary": indicators.summarize(candles + [live]) if live and candles else None,
+                    "first_open_time": candles[0]["time"] if candles else None,
                     "last_open_time": candles[-1]["time"] if candles else None})
         return out
 
-    async def multi_timeframe(self, symbol: str, intervals=("15m", "1h", "4h", "1d")) -> dict:
-        res = await asyncio.gather(*(self.technical_analysis(symbol, iv) for iv in intervals), return_exceptions=True)
-        return {iv: (r if not isinstance(r, Exception) else {"error": str(r)}) for iv, r in zip(intervals, res)}
+    async def multi_timeframe(self, symbol: str, intervals=None) -> dict:
+        """Analysis for the timeframes you name ('1m,3m,5m,15m' or a list); default ANALYSIS_INTERVALS."""
+        res = {}
+        for iv in parse_intervals(intervals):   # sequential: WS keeps one kline interval per symbol
+            try:
+                res[iv] = await self.technical_analysis(symbol, iv)
+            except Exception as e:
+                res[iv] = {"error": str(e)}
+        return res
 
     async def scan_market(self, top: int = 15, sort_by: str = "change", min_quote_vol: float = 1_000_000) -> list[dict]:
         tickers = await self.rest.get_tickers()

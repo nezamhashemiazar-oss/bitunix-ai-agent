@@ -256,15 +256,20 @@ def build_tools() -> dict[str, Tool]:
     async def _snap(ctx, symbol):
         return await ctx.services.engine.market_snapshot(symbol)
 
-    @add("technical_analysis", "Indicators from closed candles: EMA20/50/200, RSI, MACD, Bollinger, ATR, StochRSI, ADX, VWAP, swings, trend.",
+    @add("technical_analysis", "Indicators (EMA20/50/200, RSI, MACD, Bollinger, ATR, StochRSI, ADX, VWAP, swings, trend) on closed candles "
+         "PLUS the live forming candle from WebSocket and its summary (live_summary), all on last price by default.",
          _obj({"symbol": S, "interval": {"type": "string", "enum": next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval")},
                "limit": I, "kline_type": {"type": "string", "enum": ["LAST_PRICE", "MARK_PRICE"]}}, ["symbol"]))
-    async def _ta(ctx, symbol, interval="1h", limit=200, kline_type="LAST_PRICE"):
+    async def _ta(ctx, symbol, interval="5m", limit=200, kline_type="LAST_PRICE"):
         return await ctx.services.engine.technical_analysis(symbol, interval, limit, kline_type)
 
-    @add("multi_timeframe_analysis", "Technical analysis on 15m, 1h, 4h and 1d at once.", _obj({"symbol": S}, ["symbol"]))
-    async def _mtf(ctx, symbol):
-        return await ctx.services.engine.multi_timeframe(symbol)
+    @add("multi_timeframe_analysis", "Technical analysis on several timeframes at once. Pass the timeframes the user cares about "
+         "(e.g. [\"1m\",\"3m\",\"5m\",\"15m\"]); without intervals it uses ANALYSIS_INTERVALS.",
+         _obj({"symbol": S, "intervals": {"type": "array", "items": {"type": "string",
+                                                                     "enum": next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval")},
+                                          "description": "Timeframes to analyze, e.g. [\"1m\",\"3m\",\"5m\",\"15m\"]"}}, ["symbol"]))
+    async def _mtf(ctx, symbol, intervals=None):
+        return await ctx.services.engine.multi_timeframe(symbol, intervals)
 
     @add("scan_market", "Rank all futures by 24h change, loss, volume or volatility.",
          _obj({"sort_by": {"type": "string", "enum": ["change", "loss", "volume", "volatility", "abs_change"]}, "top": I, "min_quote_vol": N}))

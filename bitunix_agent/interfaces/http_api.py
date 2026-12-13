@@ -140,7 +140,7 @@ def build_app(agent) -> Starlette:
         return await agent.engine.market_snapshot(req.path_params["symbol"])
 
     async def analysis(req):
-        return await agent.engine.technical_analysis(req.path_params["symbol"], req.query_params.get("interval", "1h"))
+        return await agent.engine.technical_analysis(req.path_params["symbol"], req.query_params.get("interval", "5m"))
 
     async def tools(req):
         return [dict(t.schema(), mutating=t.mutating) for t in agent.tools.values()]
