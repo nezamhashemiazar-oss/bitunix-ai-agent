@@ -170,24 +170,31 @@ class Monitor:
                 done.add("trail")
 
     # ---------------------------------------------------------------- scheduled agent prompts
+    async def _run_task(self, t: dict):
+        """One scheduled run. The agent works in its OWN context (task:<id>): its history and its chat lock
+        are separate from the user's chat, so a long task turn never blocks the user's messages. The reply is
+        still sent to the chat that created the task."""
+        self.db.bump_task(t["id"], t["every_sec"])
+        if not self.run_agent:
+            return
+        prompt = t["prompt"]
+        always = prompt.startswith("!ALWAYS ")
+        prompt = prompt.removeprefix("!ALWAYS ")
+        if not always:
+            prompt += ("\n\n(Quiet task: message the user ONLY if something happened since the last run: "
+                       "an entry/exit signal, an order placed or filled, TP/SL hit, a NEW error, or a big move. "
+                       "Otherwise reply with exactly: SILENT)")
+        reply = await self.run_agent(f"task:{t['id']}", f"[Scheduled task {t['id']}] {prompt}")
+        if not always and _is_quiet(reply, self._last_task_reply.get(t["id"])):
+            return
+        self._last_task_reply[t["id"]] = reply
+        await self._broadcast(reply, t["chat_id"])
+
     async def _tasks_loop(self):
         while True:
             try:
                 for t in self.db.due_tasks():
-                    self.db.bump_task(t["id"], t["every_sec"])
-                    if self.run_agent:
-                        prompt = t["prompt"]
-                        always = prompt.startswith("!ALWAYS ")
-                        prompt = prompt.removeprefix("!ALWAYS ")
-                        if not always:
-                            prompt += ("\n\n(Quiet task: message the user ONLY if something happened since the last run: "
-                                       "an entry/exit signal, an order placed or filled, TP/SL hit, a NEW error, or a big move. "
-                                       "Otherwise reply with exactly: SILENT)")
-                        reply = await self.run_agent(t["chat_id"], f"[Scheduled task {t['id']}] {prompt}")
-                        if not always and _is_quiet(reply, self._last_task_reply.get(t["id"])):
-                            continue
-                        self._last_task_reply[t["id"]] = reply
-                        await self._broadcast(reply, t["chat_id"])
+                    await self._run_task(t)
             except Exception:
                 log.exception("tasks loop")
             await asyncio.sleep(5)
