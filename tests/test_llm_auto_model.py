@@ -132,10 +132,10 @@ def test_fixed_model_unchanged():
     assert not l.auto and l.model == "agnes-3.0-flash"
 
 
-def test_router_auto_used_when_accepted(monkeypatch):
+def test_router_auto_used_only_when_advertised(monkeypatch):
     def h(req):
         if req.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "x"}]})
+            return httpx.Response(200, json={"data": [{"id": "auto"}, {"id": "x"}]})
         return _answered(json.loads(req.content)["model"], req)
     _patch(monkeypatch, h)
     l = LLM("custom", "k", "auto", "https://x.test/v1")
@@ -172,7 +172,7 @@ def test_probe_never_waits_on_5xx(monkeypatch):
     t = time.time()
     asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
     assert l.model == "good" and time.time() - t < 3
-    assert calls.count("dead") == 1 and calls.count("auto") == 1
+    assert calls.count("dead") == 1 and calls.count("auto") == 0
 
 
 def test_auto_switches_on_timeout(monkeypatch):

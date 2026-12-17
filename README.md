@@ -67,6 +67,8 @@ Every failure comes back to the model as a structured error with the official me
 - Kill switch, max leverage, max notional, max risk per trade, daily loss limit, stop-loss requirement, symbol allow list.
 - Every exchange action is journaled in SQLite (`trade_journal` tool, `/v1/journal`).
 - The brain must be able to call tools. `LLM_MODEL=auto` only accepts a model that answers with a real `tool_calls` response and skips chat-only ones; with no tool-capable model the agent refuses instead of inventing balances, positions or prices.
+- Auto selection uses the key-authenticated `/models` list, filters explicit unavailable/access/credentials/quota/rate-limit metadata, and never guesses an unadvertised `auto` model. A verified working model stays selected; discovery is cached for 60 seconds. Gateways that return only model IDs still need one initial validation because that catalog does not prove your key has credit or access. Set `LLM_MODEL_ALLOW` to comma-separated **exact IDs** to restrict selection to models you know work with your key.
+- Auto mode immediately skips failures without sleeping/retrying. Missing models/credentials/access and models that ignore tools stay disabled for this LLM instance; reload LLM settings after fixing access. Temporary rate limits honor `Retry-After` (at least 60 seconds), and exhausted balance/quota is skipped for 1 hour rather than mistaken for a per-minute limit. An invalid account key stops selection instead of trying every model. Optional timing controls are documented in `.env.example`.
 - Telegram/Slack allow lists by user id; HTTP API protected by a bearer token.
 - POST requests are never blindly re-sent after a network error; every order carries a clientId so state can be checked.
 

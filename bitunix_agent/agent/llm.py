@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
+from email.utils import parsedate_to_datetime
 from types import SimpleNamespace as _NS
 from typing import Any
 
@@ -39,6 +41,93 @@ _MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exis
 _SHORT_ERRS = ("http 429", "[429]", "rate limit", "rate_limit", "tokens per minute", "too large", "[413]", "http 413",
                "timeout/network")
 _PROBE_MAX_TOKENS = 512   # reasoning models (gpt-oss, qwen3, r1...) think first: 64 tokens was too few for the tool call
+_QUOTA_ERRS = ("http 402", "[402]", "insufficient", "quota_exceeded", "quota exceeded", "quota exhausted", "free_tier",
+               "exceeded your current quota", "balance", "billing", "payment required", "credits",
+               "daily limit", "tokens per day", "requests per day")
+_PERMANENT_ERRS = ("http 404", "http 403", "http 401", "[401]", "model_not_found", "invalid model", "unknown model", "does not exist",
+                   "no active", "no credentials", "access denied", "model not allowed", "ignores `tools`",
+                   "without calling the probe tool")
+
+
+def _seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "") or default)
+        return value if math.isfinite(value) and value > 0 else default
+    except ValueError:
+        return default
+
+
+def _retry_after(value: str) -> float:
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            delay = parsedate_to_datetime(value).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError):
+            return 0.0
+    return max(0.0, delay) if math.isfinite(delay) else 0.0
+
+
+class _HTTPError(RuntimeError):
+    """Keep rate-limit timing instead of losing it in a formatted error string."""
+    def __init__(self, response: httpx.Response, where: str = ""):
+        self.status_code = response.status_code
+        self.retry_after = _retry_after(response.headers.get("retry-after", ""))
+        super().__init__(f"LLM HTTP {response.status_code}{where}: {response.text[:500]}")
+
+
+def _key_error(err: Exception) -> bool:
+    low = str(err).lower()
+    # A router's *upstream* credentials may be missing for one model, not our whole key.
+    if "no active" in low or "no credentials" in low or "upstream" in low:
+        return False
+    return getattr(err, "status_code", None) == 401 or any(
+        x in low for x in ("invalid_api_key", "invalid api key", "incorrect api key", "api key is invalid"))
+
+
+def _unavailable(row: dict) -> bool:
+    """Use explicit gateway metadata only; an id-only catalog still needs one real validation."""
+    for name in ("active", "enabled", "available", "accessible", "can_access", "supports_tools"):
+        value = row.get(name)
+        if value is False or value == 0 or (isinstance(value, str) and value.lower() in {"false", "0", "no"}):
+            return True
+    if str(row.get("status", "")).lower() in {
+        "disabled", "inactive", "unavailable", "unauthorized", "forbidden", "rate_limited", "exhausted"}:
+        return True
+    params = row.get("supported_parameters")
+    if isinstance(params, list) and "tools" not in params:
+        return True
+    for name in ("active_credentials", "available_credentials"):
+        value = row.get(name)
+        if isinstance(value, list) and not value:
+            return True
+        if value is not None:
+            try:
+                if float(value) <= 0:
+                    return True
+            except (ValueError, TypeError):
+                pass
+    for name in ("quota", "rate_limit", "rate_limits"):
+        value = row.get(name)
+        if isinstance(value, dict):
+            for field in ("remaining", "remaining_requests", "remaining_tokens"):
+                remaining = value.get(field)
+                if remaining is not None:
+                    try:
+                        if float(remaining) <= 0:
+                            return True
+                    except (ValueError, TypeError):
+                        pass
+    # A zero balance does not rule out a genuinely free model.
+    pricing = row.get("pricing")
+    try:
+        free = isinstance(pricing, dict) and all(
+            pricing.get(p) is not None and float(pricing[p]) == 0 for p in ("prompt", "completion"))
+        if row.get("balance") is not None and float(row["balance"]) <= 0 and not free:
+            return True
+    except (ValueError, TypeError):
+        pass
+    return False
 
 
 # Common names people type for LLM_PROVIDER that are really an OpenAI-compatible endpoint.
@@ -85,6 +174,10 @@ class LLM:
         self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider != "anthropic"
         self.model = "" if self.auto else (model or PROVIDERS[provider]["model"])
         self._bad_until: dict[str, float] = {}
+        self._models_cache: list[str] | None = None
+        self._models_until = 0.0
+        self._discovery_error: Exception | None = None
+        self._key_failure: Exception | None = None
         self._probing = False
         self._pick_lock: asyncio.Lock | None = None
         self.temperature = temperature
@@ -114,36 +207,32 @@ class LLM:
         return cls._sem
 
     async def _post(self, url: str, headers: dict, body: dict) -> dict:
-        """POST with retry: a 429 rate limit or 5xx waits (Retry-After, else 5s, 10s, 20s) and tries again.
-        A used-up quota (insufficient_quota) is not retried: waiting won't fix it."""
+        """Fixed models retry transient errors; auto mode immediately skips a failed model.
+        Waiting/retrying a blocked model before switching wastes the user's time."""
         try:
             retries = max(0, int(float(os.getenv("LLM_RETRIES", "3"))))
         except ValueError:
             retries = 3
-        if self._probing:
-            retries = 0          # auto-model probe: a failing model is skipped at once, never waited on
-        elif self.auto:
-            retries = min(retries, 1)  # auto mode: one short retry, then switch to another model
+        if self._probing or self.auto:
+            retries = 0          # do not retry/wait on a model we can replace
+        timeout = min(self.timeout, _seconds("LLM_AUTO_PROBE_TIMEOUT_SEC", 15.0)) if self._probing else self.timeout
         for attempt in range(retries + 1):
             async with self._semaphore():
                 try:
-                    async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
+                    async with httpx.AsyncClient(timeout=timeout, trust_env=True) as c:
                         r = await c.post(url, headers=headers, json=body)
                 except (httpx.TimeoutException, httpx.NetworkError) as e:
                     if attempt == retries or self.auto:
-                        raise RuntimeError(f"LLM timeout/network error after {self.timeout:.0f}s "
+                        raise RuntimeError(f"LLM timeout/network error after {timeout:.0f}s "
                                            f"({type(e).__name__}) on model {body.get('model')}") from e
                     log.warning("LLM %s, retry %d/%d", type(e).__name__, attempt + 1, retries)
                     continue
             if r.status_code < 400:
                 return _parse_body(r.text)
             retryable = r.status_code == 429 or r.status_code >= 500
-            if not retryable or attempt == retries or "insufficient_quota" in r.text:
-                raise RuntimeError(f"LLM HTTP {r.status_code}: {r.text[:500]}")
-            try:
-                wait = min(10.0 if self.auto else 60.0, float(r.headers.get("retry-after", "")))
-            except ValueError:
-                wait = 5.0 * (2 ** attempt)
+            if not retryable or attempt == retries or any(x in r.text.lower() for x in _QUOTA_ERRS):
+                raise _HTTPError(r)
+            wait = min(60.0, _retry_after(r.headers["retry-after"])) if "retry-after" in r.headers else 5.0 * (2 ** attempt)
             log.warning("LLM HTTP %s, retry %d/%d in %.0fs", r.status_code, attempt + 1, retries, wait)
             await asyncio.sleep(wait)
         raise RuntimeError("LLM request failed")
@@ -160,11 +249,44 @@ class LLM:
         async with httpx.AsyncClient(timeout=30, trust_env=True) as c:
             r = await c.get(url + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
         if r.status_code >= 400:
-            raise RuntimeError(f"LLM HTTP {r.status_code} on /models: {r.text[:300]}")
+            raise _HTTPError(r, " on /models")
         d = r.json()
-        rows = d.get("data", d) if isinstance(d, dict) else d
-        ids = [m.get("id") if isinstance(m, dict) else str(m) for m in rows or []]
-        return [i for i in ids if i and not any(x in i.lower() for x in _SKIP)]
+        rows = d.get("data", d.get("models")) if isinstance(d, dict) else d
+        if not isinstance(rows, list):
+            raise RuntimeError("LLM /models returned no model list; set LLM_MODEL to a known working model")
+        ids = []
+        for row in rows:
+            if isinstance(row, dict):
+                if _unavailable(row):
+                    continue
+                mid = row.get("id")
+            else:
+                mid = row
+            if isinstance(mid, str) and mid and not any(x in mid.lower() for x in _SKIP):
+                ids.append(mid)
+        return list(dict.fromkeys(ids))
+
+    async def _available_models(self) -> list[str]:
+        """Cache discovery and failures for this LLM/key, never invent a router model."""
+        if self._key_failure:
+            raise self._key_failure
+        if self._models_until > time.time():
+            if self._discovery_error:
+                raise self._discovery_error
+            return self._models_cache or []
+        ttl = _seconds("LLM_AUTO_MODELS_TTL_SEC", 60.0)
+        try:
+            self._models_cache = await self.list_models()
+            self._discovery_error = None
+        except Exception as e:
+            self._discovery_error = e
+            if _key_error(e):
+                self._key_failure = e
+            ttl = max(ttl, getattr(e, "retry_after", 0.0))
+            raise
+        finally:
+            self._models_until = time.time() + ttl
+        return self._models_cache
 
     def _ordered(self, ids: list[str]) -> list[str]:
         """LLM_MODEL_PREFER (comma list of names or name parts) goes first, in that order; the rest keep the endpoint's order."""
@@ -172,35 +294,46 @@ class LLM:
         first = [i for p in prefer for i in ids if p in i.lower()]
         return list(dict.fromkeys(first + ids))
 
-    def _mark_bad(self, mid: str, err: str = "") -> None:
-        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600). A per-minute limit or a request that was
-        too big only skips it for LLM_AUTO_SHORT_COOLDOWN_SEC (default 60), so a good model isn't lost for 10 min."""
-        short = any(x in (err or "").lower() for x in _SHORT_ERRS)
-        name, default = ("LLM_AUTO_SHORT_COOLDOWN_SEC", 60.0) if short else ("LLM_AUTO_COOLDOWN_SEC", 600.0)
-        try:
-            cd = float(os.getenv(name, "") or default)
-        except ValueError:
-            cd = default
-        self._bad_until[mid] = time.time() + cd
+    def _mark_bad(self, mid: str, err: str | Exception = "") -> None:
+        """Unavailable credentials stay disabled; quota is not a per-minute rate limit."""
+        low = str(err).lower()
+        if any(x in low for x in _PERMANENT_ERRS):
+            until = math.inf       # key/model access cannot be repaired by retrying; reload settings to reset
+        else:
+            if any(x in low for x in _QUOTA_ERRS):
+                name, default = "LLM_AUTO_QUOTA_COOLDOWN_SEC", 3600.0
+            elif any(x in low for x in _SHORT_ERRS):
+                name, default = "LLM_AUTO_SHORT_COOLDOWN_SEC", 60.0
+            else:
+                name, default = "LLM_AUTO_COOLDOWN_SEC", 600.0
+            until = time.time() + max(_seconds(name, default), getattr(err, "retry_after", 0.0))
+        self._bad_until[mid] = max(self._bad_until.get(mid, 0.0), until)
 
-    async def pick_model(self) -> str:
-        try:
-            listed = await self.list_models()
-        except Exception as e:  # noqa: BLE001
-            log.warning("LLM auto model: /models failed (%s); trying the endpoint's own 'auto'", str(e)[:120])
-            listed = []
-        # routers with their own smart routing (NovaRoute etc.) accept model="auto": try it first, then the list
+    async def pick_model(self, *, attempted: set[str] | None = None) -> str:
+        if self._pick_lock is None:
+            self._pick_lock = asyncio.Lock()
+        async with self._pick_lock:
+            if self._key_failure:
+                raise self._key_failure
+            if self.model and self._bad_until.get(self.model, 0) <= time.time():
+                return self.model    # a verified working model is sticky, including explicit startup picks
+            return await self._pick_model(attempted if attempted is not None else set())
+
+    async def _pick_model(self, attempted: set[str]) -> str:
+        self.model = ""
+        listed = await self._available_models()
+        allow = {m.strip() for m in os.getenv("LLM_MODEL_ALLOW", "").split(",") if m.strip()}
         now = time.time()
-        ids = [i for i in self._ordered(listed + ["auto"]) if self._bad_until.get(i, 0) <= now]
-        if "auto" in ids and not any(p.strip() for p in os.getenv("LLM_MODEL_PREFER", "").split(",")):
-            ids = ["auto"] + [i for i in ids if i != "auto"]
+        ids = [i for i in self._ordered(listed) if (not allow or i in allow)
+               and self._bad_until.get(i, 0) <= now and i not in attempted]
         if not ids:
             raise RuntimeError("LLM auto model: the endpoint lists no usable chat model for this key"
-                               + " (every listed model failed in the last few minutes)")
+                               " (models are unavailable, excluded, or cooling down; no blind fallback)")
         probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
                                                         "parameters": {"type": "object", "properties": {}}}}]
         last = ""
-        for mid in ids[:self._max_tries()]:
+        for mid in ids[:max(0, self._max_tries() - len(attempted))]:
+            attempted.add(mid)
             try:
                 out = await self._probe(mid, probe_tool)
                 if not _probe_called_a_tool(out):
@@ -214,8 +347,11 @@ class LLM:
                 log.info("LLM auto model -> %s", mid)
                 return mid
             except Exception as e:  # noqa: BLE001
+                if _key_error(e):
+                    self._key_failure = e
+                    raise             # an invalid account key cannot be fixed by changing models
                 last = str(e)[:300]
-                self._mark_bad(mid, last)
+                self._mark_bad(mid, e)
                 log.warning("LLM auto model: %s failed (%s)", mid, last[:160])
         raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
 
@@ -235,7 +371,10 @@ class LLM:
                 return await self.client.chat.completions.create(
                     model=mid, messages=msgs, tools=probe_tool, tool_choice="required", max_tokens=_PROBE_MAX_TOKENS)
             except RuntimeError as e:
-                if "http 400" not in str(e).lower() and "http 422" not in str(e).lower():
+                low = str(e).lower()
+                if (not any(x in low for x in ("http 400", "http 422"))
+                        or any(x in low for x in _QUOTA_ERRS + _PERMANENT_ERRS)
+                        or not any(x in low for x in ("tool_choice", "max_tokens", "max_completion_tokens"))):
                     raise
                 log.info("LLM auto model: %s rejected the strict probe (%s); retrying plain", mid, str(e)[:120])
                 return await self.client.chat.completions.create(model=mid, messages=msgs, tools=probe_tool,
@@ -246,28 +385,28 @@ class LLM:
     async def _openai(self, system, messages, tools):
         if not self.auto:
             return await self._openai_once(system, messages, tools)
+        attempted: set[str] = set()
         for _ in range(self._max_tries()):
-            if not self.model:
-                if self._pick_lock is None:
-                    self._pick_lock = asyncio.Lock()
-                async with self._pick_lock:   # parallel tasks wait for one pick instead of each probing
-                    if not self.model:
-                        await self.pick_model()
+            mid = await self.pick_model(attempted=attempted)
+            attempted.add(mid)
             try:
-                return await self._openai_once(system, messages, tools)
+                return await self._openai_once(system, messages, tools, model=mid)
             except RuntimeError as e:
+                if _key_error(e):
+                    self._key_failure = e
+                    raise
                 low = str(e).lower()
-                # any HTTP error from the endpoint is this model's problem (a router wraps the upstream's 413/429
-                # inside its own 4xx/5xx): move to the next model instead of failing the whole request
+                # Routers can wrap upstream errors in another HTTP status.
                 if "llm http" not in low and not any(x in low for x in _MODEL_ERRS):
                     raise
-                log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:160])
-                self._mark_bad(self.model, low)
-                self.model = ""
+                log.warning("LLM auto model: %s stopped working (%s); picking another", mid, str(e)[:160])
+                self._mark_bad(mid, e)
+                if self.model == mid:    # a concurrent failure must not erase a newly selected healthy model
+                    self.model = ""
         raise RuntimeError("LLM auto model: several models failed in a row")
 
-    async def _openai_once(self, system, messages, tools):
-        kw: dict[str, Any] = {"model": self.model, "messages": [{"role": "system", "content": system}] + messages,
+    async def _openai_once(self, system, messages, tools, *, model: str | None = None):
+        kw: dict[str, Any] = {"model": model if model is not None else self.model, "messages": [{"role": "system", "content": system}] + messages,
                               "temperature": self.temperature}
         if tools:
             kw["tools"] = [{"type": "function", "function": t} for t in tools]
