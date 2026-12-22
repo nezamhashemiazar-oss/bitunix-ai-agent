@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from decimal import Decimal
 from typing import Awaitable, Callable
 
@@ -12,6 +13,11 @@ from ..storage.db import DB
 from .trading import TradingEngine
 
 log = logging.getLogger("bitunix.monitor")
+
+TASK_RULES = ("\n\n(You run unattended on a timer: nobody answers you mid-run. Decide with the task's rules and the "
+              "user's latest instructions and ACT. Do not end with a menu of options or 'which one?'. Ask only when "
+              "something truly needs the user (funds, a permission), and then still do the safe part now. "
+              "When an entry is skipped, give the one concrete reason and the exact price/condition that would trigger it.)")
 Notify = Callable[[str, str], Awaitable[None]]   # (chat_id, text)
 
 
@@ -22,6 +28,7 @@ class Monitor:
         self.poll = poll_sec
         self._tasks: list[asyncio.Task] = []
         self._last_task_reply: dict[str, str] = {}
+        self._last_task_run: dict[str, float] = {}
         self.margin_rate_alert = Decimal("0.8")  # notify when marginRate crosses this (closer to 1 = closer to liquidation)
         self._warned: set[str] = set()
         self._guard_done: dict[str, set[str]] = {}   # positionId -> {"be", "trail"}
@@ -184,11 +191,42 @@ class Monitor:
             prompt += ("\n\n(Quiet task: message the user ONLY if something happened since the last run: "
                        "an entry/exit signal, an order placed or filled, TP/SL hit, a NEW error, or a big move. "
                        "Otherwise reply with exactly: SILENT)")
+        prompt += TASK_RULES
+        now = time.time()
+        since = self._last_task_run.get(t["id"], now - max(float(t["every_sec"]) * 3, 900.0))
+        self._last_task_run[t["id"]] = now
+        try:
+            said = self.db.user_messages_since(t["chat_id"], since)
+        except Exception:
+            said = []
+        if said:
+            # The task runs in its own context: without this it never sees the user's answers ("B", "start",
+            # "enter now") and keeps asking the same question while the move runs away.
+            prompt += ("\n\nTHE USER WROTE SINCE YOUR LAST RUN (newest last). These are instructions for THIS task and "
+                       "override its rules where they differ. A bare letter or number picks that option from your last "
+                       "report; start/go/yes/enter/بزن/وارد شو/آره means do it now. Act on it in this run:\n"
+                       + "\n".join(f"- {m}" for m in said))
         reply = await self.run_agent(f"task:{t['id']}", f"[Scheduled task {t['id']}] {prompt}")
-        if not always and _is_quiet(reply, self._last_task_reply.get(t["id"])):
+        if not always and not said and _is_quiet(reply, self._last_task_reply.get(t["id"])):
             return
         self._last_task_reply[t["id"]] = reply
+        await self._record_report(t, reply)
         await self._broadcast(reply, t["chat_id"])
+
+    async def _record_report(self, t: dict, reply: str):
+        """Keep the report in the user's chat history so a reply like "B" is understood by the chat agent too.
+        Written under that chat's lock so it never lands between a tool call and its result."""
+        locks = getattr(self, "chat_locks", None)
+        lock = locks.setdefault(t["chat_id"], asyncio.Lock()) if isinstance(locks, dict) else None
+        try:
+            msg = {"role": "assistant", "content": f"[Report from scheduled task {t['id']}]\n{reply}"}
+            if lock is None:
+                self.db.add_message(t["chat_id"], msg)
+            else:
+                async with lock:
+                    self.db.add_message(t["chat_id"], msg)
+        except Exception:
+            log.exception("could not record task report")
 
     async def _tasks_loop(self):
         while True:

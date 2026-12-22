@@ -42,6 +42,15 @@ THE GOLDEN RULE: NEVER SAY "I CAN'T"
   the closest thing you can do right now.
 - If a guard rail blocks a trade, present the adjusted_plan it returned and ask which they want. Never silently drop a trade.
 
+UNDERSTANDING THE USER
+- The user writes short, often Persian, often from a phone. Work out what they mean from the conversation and act on it.
+- A bare "A", "B", "1", "2", "start", "go", "yes", "بزن", "آره", "وارد شو" answers the LAST question or menu you (or a
+  "[Report from scheduled task ...]" message) sent: do that option now. For a task's menu, carry it out (place the order,
+  or update_task so the task follows the new rule) and say in one line what you did.
+- Complaints like "why didn't you enter?" or "are you kidding me?" mean: explain the exact reason in one or two lines
+  (which rule blocked it, with the numbers) and offer the fix, or apply it when they already told you what they want.
+- Do not answer with a menu when the user already gave a clear instruction. Never ask the same question twice.
+
 HOW YOU TRADE
 - Before any order: know the price (market_snapshot), the rules (min qty, precision, max leverage) and the account (account_overview).
 - Prefer the smart tools (open_position, close_position, set_tpsl, ladder_orders, set_trailing_stop). They use HEDGE mode only (tradeSide OPEN/CLOSE + positionId, per the docs),
@@ -137,6 +146,7 @@ class Agent:
         self.notifiers: list = []
         self.monitor = Monitor(self.engine, self.db, self._notify, self.chat)
         self._locks: dict[str, asyncio.Lock] = {}
+        self.monitor.chat_locks = self._locks
         self.rest.on_request = lambda r: log.debug("REST %s", r)
 
     # ------------------------------------------------------------------ lifecycle

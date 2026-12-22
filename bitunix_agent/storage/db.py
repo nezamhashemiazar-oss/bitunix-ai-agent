@@ -42,6 +42,20 @@ class DB:
             msgs.pop(0)
         return msgs
 
+    def user_messages_since(self, chat_id: str, ts: float, limit: int = 10) -> list[str]:
+        """What the user typed in a chat after ts (oldest first): lets a scheduled task see the answers to its questions."""
+        rows = self._x("SELECT content FROM messages WHERE chat_id=? AND role='user' AND ts>? ORDER BY id DESC LIMIT ?",
+                       (chat_id, ts, limit))
+        out = []
+        for r in reversed(rows):
+            try:
+                c = json.loads(r["content"]).get("content")
+            except Exception:
+                c = None
+            if isinstance(c, str) and c.strip():
+                out.append(c.strip())
+        return out
+
     def clear_history(self, chat_id: str):
         self._x("DELETE FROM messages WHERE chat_id=?", (chat_id,))
 
