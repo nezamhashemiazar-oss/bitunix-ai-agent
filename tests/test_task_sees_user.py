@@ -49,3 +49,12 @@ def test_update_task_changes_rules_and_task_cannot_loosen_itself(tmp_path):
     assert {"set_setting", "update_task", "update_risk_settings"} <= TASK_FORBIDDEN_TOOLS
     src = open(tools_mod.__file__).read()
     assert '"add_rule"' in src and "USER UPDATE" in src
+
+
+def test_go_ahead_and_menu_detection():
+    from bitunix_agent.agent.core import is_go_ahead, asks_menu
+    assert is_go_ahead("A") and is_go_ahead("Could u just run the task please ?") and is_go_ahead("بزن")
+    assert not is_go_ahead("why did the price drop so much yesterday on SKYAI and what does the chart say")
+    menu = "How do you want me to handle it?\n\n**A)** Keep it\n**B)** Deposit\n**C)** Skip"
+    assert asks_menu(menu)
+    assert not asks_menu("Opened LONG SKYAIUSDT 76 @ 0.1263, TP 0.131, SL 0.124.")

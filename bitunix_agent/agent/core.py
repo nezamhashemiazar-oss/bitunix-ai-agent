@@ -273,6 +273,7 @@ class Agent:
         schemas = [t.schema() for t in self.tools.values()]
         ctx = ToolContext(chat_id=chat_id, services=self.services)
         reply = ""
+        nudged = False
         for _ in range(self.settings.llm_max_tool_rounds):
             try:
                 out = await self.llm.chat(self._system(), history, schemas)
@@ -305,6 +306,11 @@ class Agent:
             self.db.add_message(chat_id, msg)
             if not out["tool_calls"]:
                 reply = out["content"]
+                if not nudged and is_go_ahead(text) and asks_menu(reply):
+                    # the user already picked / said "just run it" and the model answered with another menu
+                    nudged = True
+                    history.append({"role": "user", "content": GO_AHEAD_NUDGE})
+                    continue
                 break
             if on_progress:
                 try:
@@ -416,6 +422,29 @@ def _textual_tool_calls(content: str | None) -> list[dict]:
         except ValueError:
             pass
     return calls
+
+
+GO_AHEAD_NUDGE = ("[system] The user already gave the go-ahead (they picked an option or said to just run it). "
+                  "Do NOT ask again and do not offer options. Carry out the chosen option or the task now with your tools, "
+                  "then reply in one or two lines with what you did. If something real blocks it (exchange minimum, balance), "
+                  "say the exact block in one line and do the closest allowed action.")
+_GO_WORDS = ("yes", "okay", "run", "start", "do it", "execute",
+             "بزن", "آره", "اره", "باشه", "برو", "وارد شو", "اجرا", "انجام بده", "شروع")
+
+
+def is_go_ahead(text: str | None) -> bool:
+    t = (text or "").strip().lower().rstrip("!.?؟ ")
+    if not t or len(t) > 80:
+        return False
+    if t in ("go", "ok", "y") or re.fullmatch(r"(option |گزینه ?)?[a-e1-5۱-۵]", t):
+        return True
+    return any(re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", t) for w in _GO_WORDS)
+
+
+def asks_menu(reply: str | None) -> bool:
+    r = reply or ""
+    opts = re.findall(r"(?m)^\W{0,4}(?:[A-E]|[1-5])\W{0,3}[).:]", r)
+    return len(opts) >= 2 or bool(re.search(r"(?i)(how do you want|which (one|option)|do you want me to|shall i|should i)[^\n]*\?", r))
 
 
 def clean_reply(text: str | None) -> str:
