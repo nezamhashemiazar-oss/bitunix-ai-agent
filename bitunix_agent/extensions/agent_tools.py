@@ -118,6 +118,52 @@ def register(tools: dict[str, Tool], agent) -> None:
         return {"ok": True, "name": name, "value": mask(name, value), "applied": not restart,
                 "restart_needed": restart, **({"next_step": "Call restart_agent to apply it."} if restart else {})}
 
+    @add("configure_scanner", "Start/change the built-in SIGNAL SCANNER with AUTO-ENTRY (code, not the LLM). Use this whenever the "
+         "user sends a trading task spec (symbols, timeframes, min confidence, TF min confidence, strategies agreement, TF agree, "
+         "leverage, margin mode, margin per trade, scan/report seconds, max positions, breakeven/trailing ROI). Map each line of "
+         "their spec to the matching field and pass only what they gave; enabled=true starts it. It scans every scan_sec, enters "
+         "at once when the gate passes, sends an entry alert (price, TP, SL, liquidation, margin) and a report every report_sec. "
+         "Do NOT write your own scanner code or schedule_task for this.",
+         _obj({"enabled": B, "symbols": S, "timeframes": S, "min_confidence": N, "tf_min_confidence": N,
+               "min_strategies": I, "tf_agree": I, "leverage": I, "margin_mode": S, "margin_usdt": N, "scan_sec": N,
+               "report_sec": N, "max_positions": I, "tpsl_trigger": S, "breakeven_roi": N, "trailing_roi": N}, []))
+    async def _cfg_scanner(ctx, **kw):
+        from ..engine import scanner as sc
+        keys = {"enabled": "SCANNER", "symbols": "SCANNER_SYMBOLS", "timeframes": "SCANNER_TIMEFRAMES",
+                "min_confidence": "SCANNER_MIN_CONF", "tf_min_confidence": "SCANNER_TF_MIN_CONF",
+                "min_strategies": "SCANNER_MIN_STRATEGIES", "tf_agree": "SCANNER_TF_AGREE", "leverage": "SCANNER_LEVERAGE",
+                "margin_mode": "SCANNER_MARGIN_MODE", "margin_usdt": "SCANNER_MARGIN_USDT", "scan_sec": "SCANNER_SCAN_SEC",
+                "report_sec": "SCANNER_REPORT_SEC", "max_positions": "SCANNER_MAX_POSITIONS",
+                "tpsl_trigger": "SCANNER_TPSL_TRIGGER", "breakeven_roi": "AUTO_GUARD_BE_ROI", "trailing_roi": "AUTO_GUARD_TRAIL_ROI"}
+        changed = {}
+        for k, v in kw.items():
+            if k not in keys or v is None:
+                continue
+            val = ("on" if v else "off") if k == "enabled" else (",".join(v) if isinstance(v, list) else str(v)).strip()
+            if k in ("symbols", "timeframes"):
+                val = val.replace(" ", "")
+            if k == "symbols":
+                val = val.upper()
+            agent.store.set(keys[k], val)
+            os.environ[keys[k]] = val
+            changed[keys[k]] = val
+        if changed.get("AUTO_GUARD_BE_ROI") or changed.get("AUTO_GUARD_TRAIL_ROI"):
+            agent.store.set("AUTO_GUARD", "true")
+            os.environ["AUTO_GUARD"] = "true"
+        return {"ok": True, "changed": changed, "config": sc.config(), "running": sc.enabled(),
+                "dry_run": os.getenv("DRY_RUN", ""),
+                "note": "Runs in code every scan_sec. Report what changed in one line; do not invent progress."}
+
+    @add("scanner_status", "The built-in scanner's settings and its latest verdict per symbol/timeframe (why it entered or not).", _obj({}))
+    async def _scanner_status(ctx):
+        from ..engine import scanner as sc
+        mon = getattr(agent, "monitor", None)
+        last = getattr(getattr(mon, "scanner", None), "last", {}) or {}
+        return {"running": sc.enabled(), "config": sc.config(),
+                "latest": {k: {"gate": v["gate"], "timeframes": {iv: {x: t.get(x) for x in ("direction", "agree", "confidence", "votes", "adx", "rsi", "error")}
+                                                                  for iv, t in v["timeframes"].items()}, "age_sec": round(time.time() - v["time"])}
+                           for k, v in last.items()}}
+
     @add("restart_agent", "Restart J-Rock (to apply new tokens or code changes). It comes back in a few seconds.", _obj({}))
     async def _restart(ctx):
         async def later():

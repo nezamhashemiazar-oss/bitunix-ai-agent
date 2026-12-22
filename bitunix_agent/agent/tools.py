@@ -490,7 +490,8 @@ def build_tools() -> dict[str, Tool]:
 
 # ---------------------------------------------------------------------- executor
 TASK_FORBIDDEN_TOOLS = {"set_setting", "update_risk_settings", "set_dry_run", "set_confirmation_mode", "update_task",
-                        "schedule_task", "delete_task", "remember"}
+                        "schedule_task", "delete_task", "remember", "configure_scanner",
+                        "write_file", "edit_file", "run_shell", "run_python", "create_tool", "git_commit_push", "restart_agent"}
 
 
 class ToolExecutor:

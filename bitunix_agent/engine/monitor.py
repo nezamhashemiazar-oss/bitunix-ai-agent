@@ -10,6 +10,7 @@ from typing import Awaitable, Callable
 
 from ..exchange.symbols import D, normalize_symbol
 from ..storage.db import DB
+from . import scanner as scanner_mod
 from .trading import TradingEngine
 
 log = logging.getLogger("bitunix.monitor")
@@ -32,10 +33,12 @@ class Monitor:
         self.margin_rate_alert = Decimal("0.8")  # notify when marginRate crosses this (closer to 1 = closer to liquidation)
         self._warned: set[str] = set()
         self._guard_done: dict[str, set[str]] = {}   # positionId -> {"be", "trail"}
+        self.scanner = scanner_mod.Scanner(engine, lambda text: self._broadcast(text))
 
     def start(self):
         self._tasks = [asyncio.create_task(self._alerts_loop()), asyncio.create_task(self._trailing_loop()),
-                       asyncio.create_task(self._tasks_loop()), asyncio.create_task(self._guard_loop())]
+                       asyncio.create_task(self._tasks_loop()), asyncio.create_task(self._guard_loop()),
+                       asyncio.create_task(self._scanner_loop())]
         if self.engine.ws and self.engine.ws._private:
             self._tasks.append(asyncio.create_task(self._events_loop()))
 
@@ -175,6 +178,17 @@ class Monitor:
                     self.db.set_trailing(pid, chat, sym, pos_direction(p), cb, None)
                     await self._broadcast(f"📈 {sym}: ROI {roi:.1f}% → trailing stop on ({cb_roi:g}% ROI callback = {cb:.3f}% price at {lev:g}x).")
                 done.add("trail")
+
+    # ---------------------------------------------------------------- signal scanner (no LLM)
+    async def _scanner_loop(self):
+        """Code-side signal scanner + auto-entry (engine/scanner.py). Settings are read live: `SCANNER=on/off`."""
+        while True:
+            try:
+                if scanner_mod.enabled():
+                    await self.scanner.tick()
+            except Exception:
+                log.exception("scanner loop")
+            await asyncio.sleep(max(5.0, scanner_mod.cfg_f("SCANNER_SCAN_SEC")))
 
     # ---------------------------------------------------------------- scheduled agent prompts
     async def _run_task(self, t: dict):

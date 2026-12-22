@@ -1,0 +1,112 @@
+import asyncio
+import math
+from decimal import Decimal
+
+from bitunix_agent.engine import scanner as sc
+
+
+def _candles(n=200, slope=0.002, start=1.0):
+    out, p = [], start
+    for i in range(n):
+        o = p
+        p = p * (1 + slope + 0.004 * math.sin(i / 3))
+        out.append({"open": o, "high": max(o, p) * 1.001, "low": min(o, p) * 0.999, "close": p, "baseVol": 100})
+    return out
+
+
+def test_vote_uptrend_is_long_and_downtrend_is_short():
+    up = sc.vote(_candles(slope=0.002))
+    dn = sc.vote(_candles(slope=-0.002))
+    assert up["direction"] == "LONG" and up["agree"] >= 2
+    assert dn["direction"] == "SHORT" and dn["agree"] >= 2
+
+
+def test_gate_rules():
+    tf = lambda d, a, c: {"direction": d, "agree": a, "confidence": c}
+    ok = sc.gate({"1m": tf("LONG", 4, 90), "5m": tf("LONG", 4, 80), "15m": tf("LONG", 5, 90)},
+                 min_conf=80, tf_min_conf=60, min_strategies=2, tf_agree=3)
+    assert ok["ok"] and ok["direction"] == "LONG"
+    bad = sc.gate({"1m": tf("LONG", 4, 90), "5m": tf("SHORT", 4, 80), "15m": tf("LONG", 5, 90)},
+                  min_conf=80, tf_min_conf=60, min_strategies=2, tf_agree=3)
+    assert not bad["ok"] and "2 of 3" in bad["reasons"][0]
+    low = sc.gate({"1m": tf("LONG", 3, 60), "5m": tf("LONG", 3, 70), "15m": tf("LONG", 3, 70)},
+                  min_conf=70, tf_min_conf=60, min_strategies=2, tf_agree=3)
+    assert not low["ok"] and any("average" in r for r in low["reasons"])
+
+
+def test_levels_inside_liquidation_and_rr_grows():
+    tf = {"atr": 0.002, "swing_lows": [0.095], "swing_highs": [0.11]}
+    weak = sc.levels("LONG", 0.1, tf, 80, 80, 40)
+    strong = sc.levels("LONG", 0.1, tf, 100, 80, 40)
+    assert weak["stop_loss"] < 0.1 < weak["take_profit"]
+    assert 0.1 - weak["stop_loss"] <= 0.8 * 0.1 / 40 + 1e-12
+    assert strong["rr"] > weak["rr"]
+    s = sc.levels("SHORT", 0.1, tf, 90, 80, 40)
+    assert s["take_profit"] < 0.1 < s["stop_loss"]
+
+
+class _Rules:
+    min_trade_volume = Decimal("1")
+
+
+class _Syms:
+    async def get(self, s):
+        return _Rules()
+
+
+class _Rest:
+    async def get_kline(self, **kw):
+        return _candles(slope=0.002)
+
+
+class _Eng:
+    def __init__(self, avail):
+        self.rest, self.symbols, self.avail, self.orders = _Rest(), _Syms(), avail, []
+
+    async def last_price(self, s):
+        return Decimal(str(_candles(slope=0.002)[-1]["close"]))
+
+    async def positions(self, s=None):
+        return []
+
+    async def account(self):
+        return {"available": self.avail}
+
+    async def open_position(self, **kw):
+        self.orders.append(kw)
+        return {"ok": True, "qty": "1", "take_profit": kw["take_profit"], "stop_loss": kw["stop_loss"]}
+
+    async def find_position(self, *a, **k):
+        return {"liqPrice": "0.5"}
+
+
+def test_tick_enters_when_gate_passes_and_alerts(monkeypatch):
+    monkeypatch.setenv("SCANNER_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
+    msgs = []
+
+    async def bc(t):
+        msgs.append(t)
+
+    eng = _Eng(avail=200)
+    s = sc.Scanner(eng, bc)
+    out = asyncio.run(s.tick())
+    assert out[0]["gate"]["ok"], out[0]["gate"]
+    assert eng.orders and eng.orders[0]["margin_usdt"] == 90 and eng.orders[0]["leverage"] == 40
+    assert eng.orders[0]["sl_stop_type"] == "LAST_PRICE"
+    assert any("ENTRY" in m for m in msgs) and any("Scanner report" in m for m in msgs)
+
+
+def test_tick_small_balance_alerts_instead_of_ordering(monkeypatch):
+    monkeypatch.setenv("SCANNER_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
+    msgs = []
+
+    async def bc(t):
+        msgs.append(t)
+
+    eng = _Eng(avail=0.00001)
+    asyncio.run(sc.Scanner(eng, bc).tick())
+    assert not eng.orders and any("balance is too small" in m for m in msgs)
