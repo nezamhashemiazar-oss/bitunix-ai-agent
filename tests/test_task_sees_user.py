@@ -41,3 +41,11 @@ def test_user_messages_since_only_user_text(tmp_path):
     db.add_message("c", {"role": "user", "content": "start"})
     assert db.user_messages_since("c", t0) == ["start"]
     assert db.user_messages_since("c", time.time() + 5) == []
+
+
+def test_update_task_changes_rules_and_task_cannot_loosen_itself(tmp_path):
+    from bitunix_agent.agent.tools import TASK_FORBIDDEN_TOOLS
+    import bitunix_agent.agent.tools as tools_mod
+    assert {"set_setting", "update_task", "update_risk_settings"} <= TASK_FORBIDDEN_TOOLS
+    src = open(tools_mod.__file__).read()
+    assert '"add_rule"' in src and "USER UPDATE" in src

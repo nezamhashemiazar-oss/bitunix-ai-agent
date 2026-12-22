@@ -358,15 +358,22 @@ def build_tools() -> dict[str, Tool]:
         tid = ctx.services.db.add_task(ctx.chat_id, every, prompt, first)
         return {"ok": True, "task_id": tid, "every_seconds": every, "quiet": not report_every_run}
 
-    @add("update_task", "Change a scheduled task: its interval and/or quiet mode.",
-         _obj({"task_id": S, "every_minutes": N, "report_every_run": B}, ["task_id"]))
-    async def _upd_task(ctx, task_id, every_minutes=None, report_every_run=None):
+    @add("update_task", "Change a scheduled task: its rules/instruction text, its interval and/or quiet mode. "
+         "When the user changes a task's rule (thresholds, entry conditions, TP/SL, leverage, symbol), pass the FULL new "
+         "instruction (the old text with their change applied) as instruction, or the change alone as add_rule.",
+         _obj({"task_id": S, "instruction": S, "add_rule": S, "every_minutes": N, "report_every_run": B}, ["task_id"]))
+    async def _upd_task(ctx, task_id, instruction=None, add_rule=None, every_minutes=None, report_every_run=None):
         db = ctx.services.db
         t = next((x for x in db.tasks(ctx.chat_id) if x["id"] == task_id), None)
         if not t:
             return {"ok": False, "error": f"no task {task_id}", "tasks": db.tasks(ctx.chat_id)}
         every = max(15, int(float(every_minutes) * 60)) if every_minutes is not None else t["every_sec"]
         prompt = t["prompt"]
+        always = prompt.startswith("!ALWAYS ")
+        if instruction and str(instruction).strip():
+            prompt = ("!ALWAYS " if always else "") + str(instruction).strip().removeprefix("!ALWAYS ")
+        if add_rule and str(add_rule).strip():
+            prompt += f"\n\nUSER UPDATE ({time.strftime('%Y-%m-%d %H:%M')}), overrides the rules above where they differ: {str(add_rule).strip()}"
         if report_every_run is not None:
             prompt = ("!ALWAYS " if report_every_run else "") + prompt.removeprefix("!ALWAYS ")
         db._x("UPDATE tasks SET every_sec=?, prompt=? WHERE id=?", (every, prompt, task_id))
@@ -482,6 +489,10 @@ def build_tools() -> dict[str, Tool]:
 
 
 # ---------------------------------------------------------------------- executor
+TASK_FORBIDDEN_TOOLS = {"set_setting", "update_risk_settings", "set_dry_run", "set_confirmation_mode", "update_task",
+                        "schedule_task", "delete_task", "remember"}
+
+
 class ToolExecutor:
     def __init__(self, tools: dict[str, Tool], services):
         self.tools = tools
@@ -504,6 +515,11 @@ class ToolExecutor:
         if not tool:
             return {"error": "unknown_tool", "hint": f"Available tools include: {', '.join(list(self.tools)[:80])}"}
         args = {k: v for k, v in (args or {}).items() if v is not None and k != "_raw"}
+        if str(ctx.chat_id).startswith("task:") and name in TASK_FORBIDDEN_TOOLS:
+            # a task loosened its own rules (e.g. raised its extension cap) and then bought the top
+            return {"ok": False, "error": "not_allowed_in_scheduled_task",
+                    "hint": "A scheduled task must follow the rules it was given and cannot change settings, risk, "
+                            "dry-run or confirmation. Skip this run and say which rule blocked the entry."}
         if not confirmed and self.needs_confirmation(tool, args):
             summary = f"{name} {json.dumps(args, default=str)}"
             cid = self.s.db.add_confirmation(ctx.chat_id, name, args, summary)
