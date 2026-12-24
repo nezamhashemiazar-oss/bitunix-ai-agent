@@ -559,6 +559,19 @@ class Agent:
                      f"Kill switch: {'ON (new trades paused)' if self.engine.risk.kill_switch else 'off'}",
                      f"Scanner: {'on' if scanner_mod.enabled() else 'off'} | symbols: {scanner_mod.cfg('SCANNER_SYMBOLS')}",
                      f"Active tasks: {len(self.db.tasks())}"]
+            ws = getattr(self.engine, "ws", None)
+            if ws is not None:
+                try:
+                    wst = ws.status()
+                    pubs = "; ".join(f"{c['name']}: {'connected' if c['connected'] else 'DOWN'} ch={c['channels']} last={c['last_msg_age_s']}s"
+                                       for c in wst.get("public_connections") or []) or "none"
+                    priv = wst.get("private") or {}
+                    lines.append(f"WebSocket public: {pubs} | private: {'connected' if priv.get('connected') else 'off/down'} "
+                                 f"logged_in={priv.get('logged_in')} last={priv.get('last_msg_age_s')}s")
+                except Exception as e:  # noqa: BLE001
+                    lines.append(f"WebSocket: status unavailable ({type(e).__name__})")
+            else:
+                lines.append("WebSocket: not initialized")
             lines += await account_lines()
             lines += ["Open positions:"] + await position_lines()
             return "\n".join(lines)

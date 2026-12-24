@@ -105,6 +105,27 @@ async def test_plain_text_and_unknown_commands_fall_through(agent):
     await agent.stop()
 
 
+async def test_status_shows_websocket_state(agent):
+    class FakeWS:
+        def status(self):
+            return {"public_connections": [{"name": "public-0", "connected": True, "channels": 4, "last_msg_age_s": 0.2}],
+                    "private": {"connected": True, "logged_in": True, "last_msg_age_s": 0.3}}
+
+    async def fake_account(*a, **k):
+        return {"available": "10", "margin": "0", "marginCoin": "USDT",
+                "crossUnrealizedPNL": "0", "isolationUnrealizedPNL": "0"}
+
+    async def fake_positions(*a, **k):
+        return []
+
+    agent.engine.ws = FakeWS()
+    agent.engine.account = fake_account
+    agent.engine.positions = fake_positions
+    out = await agent._local_command("/status")
+    assert "WebSocket public:" in out and "public-0" in out and "private: connected" in out
+    await agent.stop()
+
+
 async def test_add_skill_and_mcp_via_menu_commands(agent):
     out = await agent._local_command("/addskill MenuSkill: always check fees first")
     assert "menuskill" in out
