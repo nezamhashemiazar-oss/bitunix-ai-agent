@@ -101,6 +101,60 @@ USER NOTES (long-term memory):
 """
 
 
+# Telegram menu commands (also handled deterministically by Agent._menu_command, no LLM guessing).
+# (command, description) - descriptions stay under Telegram's 256-char limit.
+COMMANDS: list[tuple[str, str]] = [
+    ("start", "Start - help and quick status"),
+    ("help", "Show all menu commands"),
+    ("status", "Account, scanner, kill switch, LLM"),
+    ("balance", "Available balance and margins"),
+    ("positions", "Open positions (entry, PnL, liquidation)"),
+    ("poshistory", "Closed position history from exchange"),
+    ("tradehistory", "Recent fills from exchange"),
+    ("ordershistory", "Order history from exchange"),
+    ("tpslhistory", "TP/SL order history from exchange"),
+    ("tp", "Take-profit orders on open positions"),
+    ("sl", "Stop-loss orders on open positions"),
+    ("journal", "Recent bot actions (journal)"),
+    ("scanner", "Scanner status and last signals"),
+    ("symbols", "Scanner and watch symbols"),
+    ("autotrade", "Autotrade/scanner on or off"),
+    ("scaninterval", "Scanner scan interval in seconds"),
+    ("report", "Report interval + open positions PnL"),
+    ("minconf", "Scanner minimum confidence"),
+    ("tfminconf", "Per-timeframe minimum confidence"),
+    ("tfagree", "Timeframes that must agree"),
+    ("minstrategies", "Minimum agreeing strategies per timeframe"),
+    ("margin", "Margin per trade (USDT or %)"),
+    ("risk", "Risk limits and kill switch"),
+    ("be", "Breakeven settings"),
+    ("trailing", "Trailing stop settings"),
+    ("guard", "Auto-guard settings (BE + trailing)"),
+    ("stop", "STOP: scanner off + kill switch on"),
+    ("resume", "Resume: kill switch off + scanner on"),
+    ("kill", "Kill switch on/off (pause new trades)"),
+    ("tasks", "Scheduled tasks"),
+    ("deletetasks", "Delete ALL scheduled tasks"),
+    ("skills", "Skills list"),
+    ("mcp", "MCP servers and tools"),
+    ("codereview", "Code check: compile + git log/status"),
+    ("checkai", "Check LLM provider, model, key, /models"),
+    ("models", "Models available from the LLM endpoint"),
+    ("setkey", "Set LLM API key: /setkey <key>"),
+    ("seturl", "Set LLM base URL: /seturl <url>"),
+    ("setmodel", "Set LLM model: /setmodel <model>"),
+    ("setprovider", "Set LLM provider: /setprovider <name>"),
+    ("thinking", "Thinking/temperature setting"),
+    ("settings", "Settings set in chat/env (secrets masked)"),
+    ("restart", "Restart the agent"),
+    ("reset", "Clear this chat's history"),
+    ("resetall", "Clear ALL chat history (every chat)"),
+    ("dryrun", "Dry-run (simulated orders) on/off/status"),
+    ("id", "Show your Telegram user id"),
+]
+_MENU_TOKENS = {name for name, _ in COMMANDS} - {"reset", "id", "settings", "restart"}
+
+
 @dataclass
 class Services:
     settings: Settings
@@ -358,6 +412,308 @@ class Agent:
         if low in ("/restart", "restart", "restart agent"):
             await self.tools["restart_agent"].fn(None)
             return "Restarting in 3 seconds."
+        menu = await self._menu_command(t)
+        if menu is not None:
+            return menu
+        return None
+
+    async def _menu_command(self, text: str) -> str | None:
+        """Deterministic menu commands (Telegram menu / slash commands): read live state, never guess."""
+        t = text.strip()
+        if not t.startswith("/"):
+            return None
+        parts = t[1:].split(None, 1)
+        token = parts[0].split("@")[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if token not in _MENU_TOKENS:
+            return None
+        from ..engine import scanner as scanner_mod
+        from ..engine.trading import pos_direction
+        from ..extensions.store import mask
+
+        def env(name: str, default: str = "") -> str:
+            v = os.getenv(name)
+            return v.strip() if v and v.strip() else default
+
+        async def set_setting(name: str, value: str) -> str:
+            out = await self._local_command(f"set {name}={value}")
+            return out or f"Saved {name} = {value}."
+
+        def guard_lines() -> list[str]:
+            return [f"AUTO_GUARD = {env('AUTO_GUARD', 'true')}",
+                    f"AUTO_GUARD_BE_ROI = {env('AUTO_GUARD_BE_ROI', '15')}",
+                    f"AUTO_GUARD_BE_OFFSET_ROI = {env('AUTO_GUARD_BE_OFFSET_ROI', '5')}",
+                    f"AUTO_GUARD_TRAIL_ROI = {env('AUTO_GUARD_TRAIL_ROI', '20')}",
+                    f"AUTO_GUARD_TRAIL_CALLBACK_ROI = {env('AUTO_GUARD_TRAIL_CALLBACK_ROI', '10')}",
+                    f"GUARD_SL_STOP_TYPE = {env('GUARD_SL_STOP_TYPE', 'LAST_PRICE')}"]
+
+        async def account_lines() -> list[str]:
+            try:
+                a = await self.engine.account()
+            except Exception as e:  # noqa: BLE001
+                return [f"account unavailable: {type(e).__name__}"]
+            return [f"available: {a.get('available')} {a.get('marginCoin') or self.settings.margin_coin}",
+                    f"margin: {a.get('margin')} | frozen: {a.get('frozen')}",
+                    f"cross uPnL: {a.get('crossUnrealizedPNL')} | isolated uPnL: {a.get('isolationUnrealizedPNL')}"]
+
+        async def position_lines() -> list[str]:
+            try:
+                ps = await self.engine.positions()
+            except Exception as e:  # noqa: BLE001
+                return [f"positions unavailable: {type(e).__name__}"]
+            if not ps:
+                return ["(no open positions)"]
+            out = []
+            for p in ps:
+                entry = p.get("avgOpenPrice") or p.get("entryPrice") or "?"
+                out.append(f"{p.get('symbol')} {pos_direction(p)} qty={p.get('qty')} entry={entry} lev={p.get('leverage')}x "
+                           f"{p.get('marginMode')} margin={p.get('margin')} uPnL={p.get('unrealizedPNL')} liq={p.get('liqPrice')}")
+            return out
+
+        def fmt_rows(data, keys: list[str], limit: int = 15) -> list[str]:
+            if isinstance(data, dict):
+                rows = (data.get("positionList") or data.get("orderList") or data.get("tradeList")
+                        or data.get("tpslList") or data.get("list") or [])
+                header = f"total: {data['total']}" if data.get("total") is not None else None
+            elif isinstance(data, list):
+                rows, header = data, f"total: {len(data)}"
+            else:
+                return [f"(unexpected response: {str(data)[:160]})"]
+            lines = [header] if header else []
+            for r in rows[:limit]:
+                if isinstance(r, dict):
+                    bits = [f"{k}={r[k]}" for k in keys if r.get(k) not in (None, "")]
+                    lines.append(" ".join(bits) if bits else str(r)[:160])
+                else:
+                    lines.append(str(r)[:160])
+            return lines or ["(none)"]
+
+        async def history_lines(coro, keys: list[str]) -> list[str]:
+            try:
+                return fmt_rows(await coro, keys)
+            except Exception as e:  # noqa: BLE001
+                return [f"history unavailable: {type(e).__name__}: {str(e)[:160]}"]
+
+        if token in ("help", "start"):
+            head = f"{self.settings.agent_name} — tap a command below, or just talk to me.\n" if token == "start" else ""
+            return head + "\n".join(f"/{n} — {d}" for n, d in COMMANDS)
+        if token == "status":
+            llm = self.llm
+            lines = [f"LLM: {(llm.provider + '/' + (llm.model or 'auto')) if llm else 'not configured'}",
+                     f"Dry run: {self.rest.dry_run}",
+                     f"Kill switch: {'ON (new trades paused)' if self.engine.risk.kill_switch else 'off'}",
+                     f"Scanner: {'on' if scanner_mod.enabled() else 'off'} | symbols: {scanner_mod.cfg('SCANNER_SYMBOLS')}",
+                     f"Active tasks: {len(self.db.tasks())}"]
+            lines += await account_lines()
+            lines += ["Open positions:"] + await position_lines()
+            return "\n".join(lines)
+        if token == "balance":
+            return "\n".join(await account_lines())
+        if token == "positions":
+            return "\n".join(await position_lines())
+        if token == "poshistory":
+            return "\n".join(["Position history (exchange):"] + await history_lines(
+                self.rest.get_history_positions(limit=20),
+                ["symbol", "side", "qty", "entryPrice", "closePrice", "leverage", "realizedPNL", "fee"]))
+        if token == "tradehistory":
+            return "\n".join(["Trade history (exchange fills):"] + await history_lines(
+                self.rest.get_history_trades(limit=20),
+                ["symbol", "side", "qty", "price", "avgPrice", "amount", "realizedPNL", "fee", "ctime"]))
+        if token == "ordershistory":
+            return "\n".join(["Order history (exchange):"] + await history_lines(
+                self.rest.get_history_orders(limit=20),
+                ["symbol", "side", "type", "qty", "price", "averagePrice", "dealAmount", "orderStatus", "ctime"]))
+        if token == "tpslhistory":
+            return "\n".join(["TP/SL order history (exchange):"] + await history_lines(
+                self.rest.get_history_tpsl_orders(limit=20),
+                ["symbol", "side", "positionId", "tpPrice", "slPrice", "tpStopType", "slStopType", "status", "ctime"]))
+        if token in ("tp", "sl"):
+            key = "tpPrice" if token == "tp" else "slPrice"
+            try:
+                orders = await self.rest.get_pending_tpsl_orders(limit=100) or []
+            except Exception as e:  # noqa: BLE001
+                return f"TP/SL orders unavailable: {type(e).__name__}"
+            sel = [o for o in orders if isinstance(o, dict) and o.get(key) not in (None, "", "0", 0)]
+            if not sel:
+                return f"(no open {'take-profit' if token == 'tp' else 'stop-loss'} orders)"
+            return "\n".join(f"{o.get('symbol')} pos={o.get('positionId')} {key}={o.get(key)} "
+                             f"type={o.get('tpStopType') if token == 'tp' else o.get('slStopType')} "
+                             f"qty={o.get('tpQty') or o.get('slQty') or '-'}" for o in sel[:20])
+        if token == "journal":
+            rows = self.db.journal_rows(15)
+            if not rows:
+                return "(journal is empty)"
+            return "\n".join(f"{time.strftime('%m-%d %H:%M', time.gmtime(float(r['ts'])))} {r['chat_id']} {r['action']} "
+                             f"ok={r['ok']} {str(r['request'])[:140]}" for r in rows)
+        if token == "scanner":
+            lines = [f"Scanner: {'ON' if scanner_mod.enabled() else 'off'}"]
+            lines += [f"{k} = {v}" for k, v in scanner_mod.config().items()]
+            last = getattr(getattr(self, "monitor", None), "scanner", None)
+            last = getattr(last, "last", {}) if last else {}
+            for sym, res in (last or {}).items():
+                g = (res or {}).get("gate") or {}
+                lines.append(f"{sym}: {g.get('direction') or '-'} conf={g.get('confidence')} "
+                             f"reasons={'; '.join(g.get('reasons') or []) or 'pass'}")
+            return "\n".join(lines)
+        if token == "symbols":
+            return "\n".join([f"SCANNER_SYMBOLS = {scanner_mod.cfg('SCANNER_SYMBOLS')}",
+                              f"SCANNER_TIMEFRAMES = {scanner_mod.cfg('SCANNER_TIMEFRAMES')}",
+                              f"Watch symbols: {', '.join(self.settings.watch_symbols) or '(none)'}"])
+        if token == "autotrade":
+            low_arg = arg.strip().lower()
+            if low_arg in ("on", "1", "true", "yes"):
+                return await set_setting("SCANNER", "on")
+            if low_arg in ("off", "0", "false", "no"):
+                return await set_setting("SCANNER", "off")
+            return await set_setting("SCANNER", "off" if scanner_mod.enabled() else "on")
+        if token in ("scaninterval", "minconf", "tfminconf", "tfagree", "minstrategies"):
+            name = {"scaninterval": "SCANNER_SCAN_SEC", "minconf": "SCANNER_MIN_CONF",
+                    "tfminconf": "SCANNER_TF_MIN_CONF", "tfagree": "SCANNER_TF_AGREE",
+                    "minstrategies": "SCANNER_MIN_STRATEGIES"}[token]
+            if arg:
+                return await set_setting(name, arg.split()[0])
+            return f"{name} = {scanner_mod.cfg(name)}\nChange with: /{token} <value>  (e.g. /{token} 60)"
+        if token == "report":
+            if arg:
+                return await set_setting("SCANNER_REPORT_SEC", arg.split()[0])
+            lines = [f"SCANNER_REPORT_SEC = {scanner_mod.cfg('SCANNER_REPORT_SEC')}",
+                     "Change with: /report <seconds>", "Open positions:"]
+            return "\n".join(lines + await position_lines())
+        if token == "margin":
+            lines = [f"SCANNER_MARGIN_PCT = {scanner_mod.cfg('SCANNER_MARGIN_PCT')} "
+                     f"(percent of available balance per entry; 0 = use fixed USDT below)",
+                     f"SCANNER_MARGIN_USDT = {scanner_mod.cfg('SCANNER_MARGIN_USDT')}",
+                     f"SCANNER_LEVERAGE = {scanner_mod.cfg('SCANNER_LEVERAGE')}x, mode = {scanner_mod.cfg('SCANNER_MARGIN_MODE')}",
+                     f"RISK_MAX_RISK_PER_TRADE_PCT = {env('RISK_MAX_RISK_PER_TRADE_PCT', '0')}"]
+            if arg:
+                a = arg.split()[0]
+                if a.endswith("%"):
+                    lines.append(await set_setting("SCANNER_MARGIN_PCT", a[:-1]))
+                else:
+                    lines.append(await set_setting("SCANNER_MARGIN_USDT", a))
+            else:
+                lines.append("Change with: /margin 25%  or  /margin 2 (fixed USDT)")
+            return "\n".join(lines)
+        if token == "risk":
+            st = self.engine.risk.status()
+            return "\n".join([f"Kill switch: {'ON' if st['kill_switch'] else 'off'}"]
+                             + [f"{k}: {v}" for k, v in st.items() if k != "kill_switch"])
+        if token == "be":
+            if arg:
+                return await set_setting("AUTO_GUARD_BE_ROI", arg.split()[0])
+            return "\n".join([f"AUTO_GUARD = {env('AUTO_GUARD', 'true')}",
+                              f"AUTO_GUARD_BE_ROI = {env('AUTO_GUARD_BE_ROI', '15')}",
+                              f"AUTO_GUARD_BE_OFFSET_ROI = {env('AUTO_GUARD_BE_OFFSET_ROI', '5')}",
+                              "Change with: /be <ROI %>"])
+        if token == "trailing":
+            if arg:
+                return await set_setting("AUTO_GUARD_TRAIL_ROI", arg.split()[0])
+            return "\n".join([f"AUTO_GUARD_TRAIL_ROI = {env('AUTO_GUARD_TRAIL_ROI', '20')}",
+                              f"AUTO_GUARD_TRAIL_CALLBACK_ROI = {env('AUTO_GUARD_TRAIL_CALLBACK_ROI', '10')}",
+                              f"TRAIL_PRICE_TYPE = {env('TRAIL_PRICE_TYPE', 'LAST')} | TRAIL_POLL_SEC = {env('TRAIL_POLL_SEC', '1')}",
+                              "Change with: /trailing <start ROI %>"])
+        if token == "guard":
+            return "\n".join(guard_lines() + ["Change any with: set AUTO_GUARD_BE_ROI=25 (etc.)"])
+        if token == "stop":
+            self.store.set("SCANNER", "off")
+            self.engine.risk.kill_switch = True
+            return "STOPPED: scanner off, kill switch ON — no new trades. Open positions are NOT closed; use /positions to check them."
+        if token == "resume":
+            self.engine.risk.kill_switch = False
+            self.store.set("SCANNER", "on")
+            return "RESUMED: kill switch off, scanner on."
+        if token == "kill":
+            off = arg.strip().lower() in ("off", "0", "false", "no")
+            self.engine.risk.kill_switch = not off
+            return f"Kill switch {'off — trading resumed.' if off else 'ON — new trades paused.'}"
+        if token == "dryrun":
+            low_arg = arg.strip().lower()
+            if low_arg in ("on", "1", "true"):
+                return await set_setting("DRY_RUN", "true")
+            if low_arg in ("off", "0", "false"):
+                return await set_setting("DRY_RUN", "false")
+            return f"Dry run: {'ON (orders simulated)' if self.rest.dry_run else 'off (real orders)'}"
+        if token == "tasks":
+            ts = self.db.tasks()
+            if not ts:
+                return "(no active scheduled tasks)"
+            return "\n".join(f"{t['id']} every {t['every_sec']}s: {str(t['prompt']).splitlines()[0][:140] if t['prompt'] else ''}"
+                             for t in ts)
+        if token == "deletetasks":
+            n = self.db.delete_all_tasks()
+            return f"Deleted {n} scheduled task(s). The code scanner is separate — use /stop to stop it too."
+        if token == "resetall":
+            n = self.db.clear_all_history()
+            return f"Cleared {n} chat message(s) in every chat. Journal, tasks and settings kept."
+        if token == "skills":
+            try:
+                items = self.skills.list()
+            except Exception as e:  # noqa: BLE001
+                return f"skills unavailable: {type(e).__name__}"
+            if not items:
+                return "(no skills yet — teach me with: add a skill ...)"
+            return "\n".join(f"{s['name']}{' [always]' if s['always'] else ''} — {s['description']}" for s in items)
+        if token == "mcp":
+            servers = list(getattr(self.mcp, "servers", {}).keys())
+            try:
+                tools = self.mcp.tool_specs()
+            except Exception:  # noqa: BLE001
+                tools = []
+            lines = [f"MCP servers ({len(servers)}): {', '.join(servers) or '(none)'}",
+                     f"MCP tools exposed: {len(tools)}"]
+            lines += [f"- {name}" for _, name, _, _ in tools[:30]]
+            return "\n".join(lines)
+        if token == "codereview":
+            import pathlib
+            import subprocess
+            pkg = pathlib.Path(__file__).resolve().parent.parent
+            root = pkg.parent
+            errors: list[str] = []
+            for p in sorted(pkg.rglob("*.py")):
+                try:
+                    compile(p.read_text(encoding="utf-8"), str(p), "exec")
+                except SyntaxError as e:
+                    errors.append(f"{p.relative_to(root)}:{e.lineno}: {e.msg}")
+            lines = [f"compile: {'OK (no syntax errors)' if not errors else f'{len(errors)} error(s)'}"] + errors[:10]
+            for cmd in (["git", "-C", str(root), "log", "--oneline", "-5"], ["git", "-C", str(root), "status", "--short"]):
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                    lines.append("$ " + " ".join(cmd[2:]) + "\n" + ((r.stdout or r.stderr).strip()[:800] or "(clean)"))
+                except Exception as e:  # noqa: BLE001
+                    lines.append(f"git unavailable: {e}")
+            return "\n".join(lines)
+        if token in ("checkai", "models"):
+            llm = self.llm
+            if not llm:
+                return ("LLM not configured" + (f" ({self.llm_error})" if getattr(self, "llm_error", None) else "")
+                        + ".\nSet it with /setkey, /setprovider, /setmodel, /seturl — then /checkai again.")
+            lines = [f"provider: {llm.provider}",
+                     f"model: {llm.model or 'auto (not picked yet)'}",
+                     f"api key: {mask('LLM_API_KEY', llm.api_key)}",
+                     f"base url: {llm.base_url}", f"timeout: {llm.timeout}s | temperature: {llm.temperature}"]
+            if llm.provider == "anthropic":
+                lines.append("/models check skipped for anthropic (different API shape)")
+            else:
+                try:
+                    ids = await llm.list_models()
+                    lines.append(f"/models reachable: {len(ids)} models" + (f"; first: {', '.join(ids[:8])}" if token == "checkai" else ""))
+                    if token == "models":
+                        lines.append(", ".join(ids[:30]))
+                except Exception as e:  # noqa: BLE001
+                    lines.append(f"/models failed: {str(e)[:200]}")
+            return "\n".join(lines)
+        if token == "thinking":
+            if arg:
+                return await set_setting("LLM_TEMPERATURE", arg.split()[0])
+            temp = self.llm.temperature if self.llm else env("LLM_TEMPERATURE", "0.2")
+            return (f"temperature: {temp}\nThere is no separate reasoning-effort/thinking-level setting in this codebase — "
+                    "temperature is the only knob (plus auto-model probing). Change with: /thinking <0-1>")
+        if token in ("setkey", "seturl", "setmodel", "setprovider"):
+            name = {"setkey": "LLM_API_KEY", "seturl": "LLM_BASE_URL",
+                    "setmodel": "LLM_MODEL", "setprovider": "LLM_PROVIDER"}[token]
+            if not arg:
+                return f"{name} = {mask(name, os.getenv(name))}\nSend: /{token} <value>   (then delete that message)"
+            return await set_setting(name, arg.split()[0])
         return None
 
 

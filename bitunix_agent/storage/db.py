@@ -114,6 +114,16 @@ class DB:
     def delete_task(self, tid: str):
         self._x("UPDATE tasks SET active=0 WHERE id=?", (tid,))
 
+    def delete_all_tasks(self) -> int:
+        n = self._x("SELECT count(*) AS n FROM tasks WHERE active=1")[0]["n"]
+        self._x("UPDATE tasks SET active=0 WHERE active=1")
+        return int(n or 0)
+
+    def clear_all_history(self) -> int:
+        n = self._x("SELECT count(*) AS n FROM messages")[0]["n"]
+        self._x("DELETE FROM messages")
+        return int(n or 0)
+
     # ---------------------------------------------------------------- confirmations
     def add_confirmation(self, chat_id, tool, args, summary) -> str:
         cid = uuid.uuid4().hex[:6]

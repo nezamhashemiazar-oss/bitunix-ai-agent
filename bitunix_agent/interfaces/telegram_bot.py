@@ -6,9 +6,11 @@ import time
 import logging
 import os
 
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+from ..agent.core import COMMANDS
 
 log = logging.getLogger("bitunix.telegram")
 
@@ -16,7 +18,8 @@ HELP = ("Talk to me in plain language, e.g.\n"
         "• long BTC 100 USDT margin 10x, SL 2%, TP 4%\n"
         "• analyze ETH on 4h\n• close half my SOL\n• alert me if BTC hits 70000\n"
         "• every hour, scan funding and tell me extremes\n\n"
-        "/status  account overview\n/positions  open positions\n/dryrun on|off\n/kill  pause new trades\n/reset  new conversation")
+        "Tap the ≡ menu button (bottom left) for every command — they answer from live state, no guessing:\n"
+        "/status /positions /scanner /tasks /risk /margin /be /trailing /stop /resume /help")
 
 
 def chunks(text: str, n: int = 4000):
@@ -46,13 +49,18 @@ class TelegramInterface:
         self.app.add_handler(CommandHandler("start", self.start))
         self.app.add_handler(CommandHandler("help", self.start))
         self.app.add_handler(CommandHandler("id", self.show_id))
-        self.app.add_handler(CommandHandler("status", self.cmd("Give me a short account overview: balance, positions with PnL, open orders.")))
-        self.app.add_handler(CommandHandler("positions", self.cmd("List my open positions with entry, mark, PnL, liq price and TP/SL.")))
-        self.app.add_handler(CommandHandler("kill", self.cmd("Turn the kill switch ON (pause new positions) and show risk status.")))
+        self.app.add_handler(CommandHandler("status", self.cmd("/status")))
+        self.app.add_handler(CommandHandler("positions", self.cmd("/positions")))
+        self.app.add_handler(CommandHandler("kill", self.cmd("/kill")))
         self.app.add_handler(CommandHandler("dryrun", self.dryrun))
         self.app.add_handler(CommandHandler("reset", self.cmd("/reset")))
         for c in ("set", "settings", "restart"):
             self.app.add_handler(CommandHandler(c, self.on_text))
+        # every other menu command goes through the agent's deterministic _local_command handling
+        handled = {"start", "help", "id", "status", "positions", "kill", "dryrun", "reset", "set", "settings", "restart"}
+        for name, _desc in COMMANDS:
+            if name not in handled:
+                self.app.add_handler(CommandHandler(name, self.on_text))
         self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_text))
         agent.add_notifier(self.notify)
 
@@ -89,7 +97,7 @@ class TelegramInterface:
 
     async def dryrun(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         arg = (ctx.args[0].lower() if ctx.args else "")
-        await self._run(update, f"Set dry run {'on' if arg in ('on', '1', 'true') else 'off' if arg in ('off', '0', 'false') else 'status'} and tell me the state.")
+        await self._run(update, f"/dryrun {arg}".strip())
 
     async def on_text(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await self._run(update, update.message.text)
@@ -138,6 +146,10 @@ class TelegramInterface:
                 await self.app.initialize()
                 await self.app.start()
                 await self.app.updater.start_polling(drop_pending_updates=True, error_callback=self._poll_error)
+                try:
+                    await self.app.bot.set_my_commands([BotCommand(n, d) for n, d in COMMANDS])
+                except Exception as e:  # noqa: BLE001 - the menu is a nicety; polling must not die for it
+                    log.warning("set_my_commands failed: %s", e)
                 self.ready = True
                 me = self.app.bot.username
                 print(f"Telegram: connected as @{me}")
