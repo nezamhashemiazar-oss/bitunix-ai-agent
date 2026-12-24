@@ -302,7 +302,28 @@ class TradingEngine:
                                         leverage=leverage, risk_usdt=risk_usdt, risk_pct=risk_pct, stop_loss=stop_loss)
         tp = rules.round_price(take_profit) if take_profit is not None else None
         sl = rules.round_price(stop_loss) if stop_loss is not None else None
-        problems = self.check_tpsl(side, ref, tp, sl)
+        # An entry-attached stop must trigger before liquidation. That check existed for stops set
+        # later (set_tpsl passes the position's liqPrice) but was never wired into entries, so an
+        # isolated position could be opened with a stop the exchange would never reach.
+        liq = None
+        if sl is not None:
+            mode = {"ISOLATED": "ISOLATION"}.get(str(margin_mode or "").upper(), str(margin_mode or "").upper()) or None
+            lev_liq = leverage
+            if mode is None or (mode == "ISOLATION" and not lev_liq):
+                try:
+                    cur = await self.rest.get_leverage_margin_mode(symbol=symbol, marginCoin=self.s.margin_coin) or {}
+                    mode = mode or str(cur.get("marginMode") or "").upper()
+                    lev_liq = lev_liq or cur.get("leverage")
+                except Exception as e:  # noqa: BLE001 - unknown mode: skip the liq check, do not block the trade on it
+                    log.warning("open_position: could not read margin mode for %s (%s)", symbol, e)
+            if mode == "ISOLATION" and lev_liq:
+                try:
+                    lev_clamped = max(rules.min_leverage, min(int(lev_liq), rules.max_leverage))
+                    est = await self.estimate_liquidation(symbol=symbol, side=side, entry=ref, leverage=lev_clamped, qty=q)
+                    liq = est.get("estimated_liq_price")
+                except Exception as e:  # noqa: BLE001
+                    log.warning("open_position: liquidation estimate failed for %s (%s)", symbol, e)
+        problems = self.check_tpsl(side, ref, tp, sl, liq)
         # marketable-limit band check uses mark
         problems += [x for x in rules.check_order(q, price, order_type, "BUY" if side == "LONG" else "SELL", mark)
                      if "max " not in x or "split" not in x]
@@ -591,7 +612,8 @@ class TradingEngine:
                 mmr = D(t["maintenanceMarginRate"]); break
         im = D(1) / leverage
         liq = entry * (1 - im + mmr) if direction(side) == "LONG" else entry * (1 + im - mmr)
-        return {"symbol": symbol, "estimated_liq_price": str(liq.quantize(D("0.0001"))), "maintenance_margin_rate": str(mmr),
+        step = (await self.symbols.get(symbol)).price_step
+        return {"symbol": symbol, "estimated_liq_price": str(liq.quantize(step)), "maintenance_margin_rate": str(mmr),
                 "notional": str(notional), "note": "Estimate for isolated margin, excluding fees and funding."}
 
 

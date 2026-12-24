@@ -134,7 +134,8 @@ def gate(tfs: dict[str, dict], *, min_conf: float, tf_min_conf: float, min_strat
     return out
 
 
-def levels(direction: str, price: float, tf: dict, confidence: float, min_conf: float, leverage: float) -> dict:
+def levels(direction: str, price: float, tf: dict, confidence: float, min_conf: float, leverage: float,
+           mmr: float = 0.005) -> dict:
     """Signal-based SL/TP: SL behind the nearest swing (1.2..3 ATR, inside the liquidation distance),
     TP = SL distance x R:R, R:R 1.5 (signal just passed the gate) .. 3 (confidence 100)."""
     a = float(tf.get("atr") or 0) or price * 0.004
@@ -142,8 +143,10 @@ def levels(direction: str, price: float, tf: dict, confidence: float, min_conf: 
     swings = [x for x in (tf.get("swing_lows") if long else tf.get("swing_highs")) or [] if (x < price if long else x > price)]
     struct = (abs(price - (max(swings) if long else min(swings))) + 0.2 * a) if swings else 1.5 * a
     sl_dist = min(max(struct, 1.2 * a), 3 * a)
-    liq_dist = price / max(leverage, 1.0)            # isolated-style distance; cross is further, so this is the safe side
-    sl_dist = min(sl_dist, 0.8 * liq_dist)
+    # Isolated liquidation distance is price*(1/leverage - maintenance margin), NOT price/leverage:
+    # ignoring mmr puts the stop beyond liquidation on high-mmr pairs (e.g. -3.2% stop vs -2.47% liq at 25x).
+    liq_dist = price * max(1.0 / max(leverage, 1.0) - float(mmr or 0), 0.0)
+    sl_dist = min(sl_dist, 0.8 * liq_dist)  # cross liquidation is further away, so this stays the safe side
     strength = 0.0 if confidence <= min_conf else min(1.0, (confidence - min_conf) / max(100 - min_conf, 1e-9))
     rr = 1.5 + 1.5 * strength
     tp_dist = sl_dist * rr
@@ -212,7 +215,6 @@ class Scanner:
         price = float(await self.engine.last_price(symbol))
         tfs = res["timeframes"]
         mid_tf = tfs[sorted(tfs, key=lambda k: _iv_sec(k))[len(tfs) // 2]] if tfs else {}
-        lv = levels(g["direction"], price, mid_tf, g["confidence"], cfg_f("SCANNER_MIN_CONF"), lev)
         acct = await self.engine.account()
         avail = float(acct.get("available") or 0)
         margin = min(cfg_f("SCANNER_MARGIN_USDT"), avail * 0.95)
@@ -226,6 +228,14 @@ class Scanner:
                        f"{avail:.4f} USDT, exchange minimum needs {min_margin:.4f} USDT margin at {lev}x.")
                 await self.broadcast(msg)
                 return {"ok": False, "skipped": msg}
+        mmr = 0.005
+        try:
+            est = await self.engine.estimate_liquidation(symbol=symbol, side=g["direction"], entry=price,
+                                                         leverage=lev, qty=margin * lev / price)
+            mmr = float(est.get("maintenance_margin_rate") or mmr)
+        except Exception:
+            pass
+        lv = levels(g["direction"], price, mid_tf, g["confidence"], cfg_f("SCANNER_MIN_CONF"), lev, mmr=mmr)
         trig = "MARK_PRICE" if cfg("SCANNER_TPSL_TRIGGER").upper().startswith("MARK") else "LAST_PRICE"
         self._last_entry[symbol] = time.time()
         r = await self.engine.open_position(symbol=symbol, side=g["direction"], order_type="MARKET", margin_usdt=margin,

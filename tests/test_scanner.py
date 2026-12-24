@@ -110,3 +110,12 @@ def test_tick_small_balance_alerts_instead_of_ordering(monkeypatch):
     eng = _Eng(avail=0.00001)
     asyncio.run(sc.Scanner(eng, bc).tick())
     assert not eng.orders and any("balance is too small" in m for m in msgs)
+
+
+def test_levels_clamp_uses_maintenance_margin_not_just_leverage():
+    # the live failure: 25x isolated, price 0.009093, mmr 1.53% -> real liq distance 2.47% (0.008868),
+    # but price/leverage alone suggested 4%, so the old 0.8x clamp put the stop at -3.2%, beyond liquidation
+    tf = {"atr": 0.001, "swing_lows": [0.005], "swing_highs": [0.013]}
+    lv = sc.levels("LONG", 0.009093, tf, 80, 80, 25, mmr=0.0153)
+    assert lv["stop_loss"] > 0.008868
+    assert lv["sl_pct"] <= 0.8 * (100 / 25 - 1.53) + 1e-9
