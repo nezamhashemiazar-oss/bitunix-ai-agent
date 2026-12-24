@@ -13,6 +13,7 @@ REQUIRED = {
     "minstrategies", "scaninterval", "autotrade", "deletetasks", "resetall",
     "poshistory", "tradehistory", "tpslhistory", "ordershistory", "codereview",
     "checkai", "setkey", "seturl", "setmodel", "setprovider", "models", "thinking",
+    "addskill", "addskillurl", "readskill", "delskill", "addmcp", "delmcp",
 }
 
 
@@ -101,4 +102,37 @@ async def test_skills_checkai_thinking_codereview(agent):
 async def test_plain_text_and_unknown_commands_fall_through(agent):
     assert await agent._local_command("just chatting, no command") is None
     assert await agent._local_command("/notacommand") is None
+    await agent.stop()
+
+
+async def test_add_skill_and_mcp_via_menu_commands(agent):
+    out = await agent._local_command("/addskill MenuSkill: always check fees first")
+    assert "menuskill" in out
+    assert "check fees" in agent.skills.read("MenuSkill")["content"]
+    out = await agent._local_command("/skills add Second: second content here")
+    assert "second" in out
+    assert "second content" in agent.skills.read("Second")["content"]
+    out = await agent._local_command("/readskill MenuSkill")
+    assert "check fees" in out
+    out = await agent._local_command("/delskill MenuSkill")
+    assert "deleted" in out.lower()
+    assert agent.skills.read("MenuSkill").get("error")
+    out = await agent._local_command("/addskillurl not-a-url")
+    assert "failed" in out.lower()
+
+    calls = []
+
+    async def fake_add(name, cfg):
+        calls.append((name, cfg))
+        return {"ok": True, "server": name, "tools": ["ping"]}
+
+    agent.mcp.add = fake_add
+    out = await agent._local_command("/addmcp demo https://example.com/mcp")
+    assert calls[0] == ("demo", {"url": "https://example.com/mcp", "headers": {}})
+    assert "connected" in out and "ping" in out
+    out = await agent._local_command("/mcp add local npx -y some-server /tmp")
+    assert calls[1][1]["command"] == "npx" and "some-server" in calls[1][1]["args"]
+    assert "Usage" in await agent._local_command("/addmcp onlyname")
+    out = await agent._local_command("/delmcp nope")
+    assert "No MCP server" in out
     await agent.stop()

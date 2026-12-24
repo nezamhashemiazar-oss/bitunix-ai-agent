@@ -135,8 +135,14 @@ COMMANDS: list[tuple[str, str]] = [
     ("kill", "Kill switch on/off (pause new trades)"),
     ("tasks", "Scheduled tasks"),
     ("deletetasks", "Delete ALL scheduled tasks"),
-    ("skills", "Skills list"),
-    ("mcp", "MCP servers and tools"),
+    ("skills", "Skills: list / add / read / delete"),
+    ("addskill", "Add a skill: /addskill Name: content"),
+    ("addskillurl", "Add skill from a URL: /addskillurl <url>"),
+    ("readskill", "Read a skill: /readskill <name>"),
+    ("delskill", "Delete a skill: /delskill <name>"),
+    ("mcp", "MCP servers: list / add / remove"),
+    ("addmcp", "Add MCP server: /addmcp <name> <url or command>"),
+    ("delmcp", "Remove MCP server: /delmcp <name>"),
     ("codereview", "Code check: compile + git log/status"),
     ("checkai", "Check LLM provider, model, key, /models"),
     ("models", "Models available from the LLM endpoint"),
@@ -439,6 +445,55 @@ class Agent:
             out = await self._local_command(f"set {name}={value}")
             return out or f"Saved {name} = {value}."
 
+        async def add_skill_text(text_in: str) -> str:
+            s = text_in.strip()
+            always = False
+            if s.lower().startswith("always "):
+                always, s = True, s[7:].strip()
+            if ":" not in s:
+                return "Usage: /addskill MySkill: <content>\nAlways-on: /addskill always MySkill: <content>"
+            name, content = s.split(":", 1)
+            name, content = name.strip(), content.strip()
+            if not name or not content:
+                return "Usage: /addskill MySkill: <content>"
+            try:
+                r = self.skills.save(name, content, "", always)
+            except Exception as e:  # noqa: BLE001
+                return f"add skill failed: {type(e).__name__}: {str(e)[:200]}"
+            slug = r.get("skill", name)
+            return f"Skill saved: {slug}{' [always-on]' if always else ''} — see /skills, read with /readskill {slug}."
+
+        async def add_mcp_text(text_in: str) -> str:
+            s = text_in.strip()
+            parts = s.split(None, 1)
+            if len(parts) < 2:
+                return ("Usage: /addmcp <name> <https://server-url>\n"
+                        "Local: /addmcp <name> <command> [args...]  e.g. /addmcp files npx -y @modelcontextprotocol/server-filesystem /sdcard")
+            name, target = parts[0].strip(), parts[1].strip()
+            import shlex
+            if target.startswith(("http://", "https://")):
+                cfg = {"url": target.split()[0], "headers": {}}
+            else:
+                try:
+                    argv = shlex.split(target)
+                except ValueError as e:
+                    return f"add MCP failed: could not parse command ({e})"
+                if not argv:
+                    return "Usage: /addmcp <name> <url or command>"
+                cfg = {"command": argv[0], "args": argv[1:], "env": {}}
+            try:
+                r = await self.mcp.add(name, cfg)
+            except Exception as e:  # noqa: BLE001
+                return f"add MCP failed: {type(e).__name__}: {str(e)[:200]}"
+            try:
+                self.refresh_mcp_tools()
+            except Exception:  # noqa: BLE001
+                pass
+            if r.get("ok"):
+                return f"MCP server '{r.get('server', name)}' connected — tools: {', '.join(r.get('tools') or []) or '(none reported)'}"
+            return (f"MCP server '{r.get('server', name)}' saved but NOT connected: {str(r.get('error'))[:200]}\n"
+                    "Fix the url/command and add it again; it retries on restart. See /mcp.")
+
         def guard_lines() -> list[str]:
             return [f"AUTO_GUARD = {env('AUTO_GUARD', 'true')}",
                     f"AUTO_GUARD_BE_ROI = {env('AUTO_GUARD_BE_ROI', '15')}",
@@ -646,23 +701,88 @@ class Agent:
             n = self.db.clear_all_history()
             return f"Cleared {n} chat message(s) in every chat. Journal, tasks and settings kept."
         if token == "skills":
+            a = arg.strip()
+            low_a = a.lower()
+            if low_a.startswith("add "):
+                return await add_skill_text(a[4:])
+            if low_a.startswith(("delete ", "del ")):
+                token, arg = "delskill", a.split(None, 1)[1]
+            elif low_a.startswith("read "):
+                token, arg = "readskill", a[5:]
+            elif a and " " not in a and ":" not in a:
+                token, arg = "readskill", a
+            else:
+                try:
+                    items = self.skills.list()
+                except Exception as e:  # noqa: BLE001
+                    return f"skills unavailable: {type(e).__name__}"
+                if not items:
+                    return "(no skills yet — add one with /addskill Name: content)"
+                return "\n".join([f"{s['name']}{' [always]' if s['always'] else ''} — {s['description']}" for s in items]
+                                 + ["Add: /addskill Name: content | Read: /readskill <name> | Delete: /delskill <name>"])
+        if token == "addskill":
+            return await add_skill_text(arg)
+        if token == "addskillurl":
+            parts = arg.split()
+            if not parts:
+                return "Usage: /addskillurl <url> [name]"
             try:
-                items = self.skills.list()
+                r = await self.skills.install_url(parts[0], parts[1] if len(parts) > 1 else None)
             except Exception as e:  # noqa: BLE001
-                return f"skills unavailable: {type(e).__name__}"
-            if not items:
-                return "(no skills yet — teach me with: add a skill ...)"
-            return "\n".join(f"{s['name']}{' [always]' if s['always'] else ''} — {s['description']}" for s in items)
+                return f"add skill from URL failed: {type(e).__name__}: {str(e)[:200]}"
+            return f"Skill installed: {r.get('skill', parts[0])} — see /skills."
+        if token == "readskill":
+            name = arg.split()[0] if arg.split() else ""
+            if not name:
+                return "Usage: /readskill <name> (see /skills)"
+            r = self.skills.read(name)
+            if r.get("error"):
+                return f"{r['error']}. Available: {', '.join(r.get('skills') or []) or '(none)'}"
+            content = r.get("content", "")
+            return content[:3500] + ("\n…(truncated)" if len(content) > 3500 else "")
+        if token == "delskill":
+            name = arg.split()[0] if arg.split() else ""
+            if not name:
+                return "Usage: /delskill <name> (see /skills)"
+            r = self.skills.delete(name)
+            if r.get("ok"):
+                return f"Skill deleted: {name}."
+            return f"{r.get('error', 'not found')}. Available: {', '.join(r.get('skills') or []) or '(none)'}"
         if token == "mcp":
-            servers = list(getattr(self.mcp, "servers", {}).keys())
+            a = arg.strip()
+            low_a = a.lower()
+            if low_a.startswith("add "):
+                return await add_mcp_text(a[4:])
+            if low_a.startswith(("delete ", "del ", "remove ")):
+                token, arg = "delmcp", a.split(None, 1)[1]
+            else:
+                try:
+                    st = self.mcp.status()
+                except Exception:  # noqa: BLE001
+                    st = []
+                lines = [f"MCP servers ({len(st)}):"]
+                for s in st:
+                    lines.append(f"- {s['name']} [{s['transport']}] {s['target']} connected={s['connected']} "
+                                 f"tools={len(s['tools'] or [])}" + (f" error={s['error']}" if s.get("error") else ""))
+                if not st:
+                    lines.append("(none)")
+                lines.append("Add: /addmcp <name> <url-or-command> | Remove: /delmcp <name>")
+                return "\n".join(lines)
+        if token == "addmcp":
+            return await add_mcp_text(arg)
+        if token == "delmcp":
+            name = arg.split()[0] if arg.split() else ""
+            if not name:
+                return "Usage: /delmcp <name> (see /mcp)"
             try:
-                tools = self.mcp.tool_specs()
+                r = await self.mcp.remove(name)
+            except Exception as e:  # noqa: BLE001
+                return f"remove MCP failed: {type(e).__name__}: {str(e)[:200]}"
+            try:
+                self.refresh_mcp_tools()
             except Exception:  # noqa: BLE001
-                tools = []
-            lines = [f"MCP servers ({len(servers)}): {', '.join(servers) or '(none)'}",
-                     f"MCP tools exposed: {len(tools)}"]
-            lines += [f"- {name}" for _, name, _, _ in tools[:30]]
-            return "\n".join(lines)
+                pass
+            return f"MCP server '{name}' removed." if r.get("ok") else f"No MCP server named '{name}'."
         if token == "codereview":
             import pathlib
             import subprocess
