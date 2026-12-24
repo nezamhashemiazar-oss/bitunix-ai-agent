@@ -35,7 +35,7 @@ log = logging.getLogger("bitunix.scanner")
 DEFAULTS = {
     "SCANNER": "off", "SCANNER_SYMBOLS": "SKYAIUSDT", "SCANNER_TIMEFRAMES": "1m,5m,15m",
     "SCANNER_MIN_CONF": "80", "SCANNER_TF_MIN_CONF": "60", "SCANNER_MIN_STRATEGIES": "2", "SCANNER_TF_AGREE": "3",
-    "SCANNER_LEVERAGE": "40", "SCANNER_MARGIN_MODE": "CROSS", "SCANNER_MARGIN_USDT": "90",
+    "SCANNER_LEVERAGE": "40", "SCANNER_MARGIN_MODE": "CROSS", "SCANNER_MARGIN_USDT": "90", "SCANNER_MARGIN_PCT": "0",
     "SCANNER_SCAN_SEC": "15", "SCANNER_REPORT_SEC": "60", "SCANNER_MAX_POSITIONS": "1",
     "SCANNER_TPSL_TRIGGER": "LAST_PRICE",
 }
@@ -217,7 +217,11 @@ class Scanner:
         mid_tf = tfs[sorted(tfs, key=lambda k: _iv_sec(k))[len(tfs) // 2]] if tfs else {}
         acct = await self.engine.account()
         avail = float(acct.get("available") or 0)
-        margin = min(cfg_f("SCANNER_MARGIN_USDT"), avail * 0.95)
+        pct = cfg_f("SCANNER_MARGIN_PCT")
+        if pct > 0:
+            margin = avail * min(pct, 95.0) / 100.0
+        else:
+            margin = min(cfg_f("SCANNER_MARGIN_USDT"), avail * 0.95)
         rules = await self.engine.symbols.get(symbol)
         min_margin = float(rules.min_trade_volume) * price / lev
         if margin < min_margin:
@@ -247,11 +251,28 @@ class Scanner:
             await self.broadcast(f"⛔ {symbol} {g['direction']} signal ({g['confidence']}%) passed, order NOT placed: {why}")
             return r
         liq = None
+        p = None
         try:
             p = await self.engine.find_position(symbol, side=g["direction"])
             liq = p and (p.get("liqPrice") or p.get("liquidationPrice"))
         except Exception:
             pass
+        # HARD GUARD: the real liquidation price wins over the estimate (fees/funding move it closer).
+        # If the placed SL sits at/behind it, pull the SL inside (80% of the entry->liq distance).
+        if liq and p:
+            try:
+                liq_f, entry_f = float(liq), float(p.get("avgOpenPrice") or price)
+                long = g["direction"] == "LONG"
+                bad = (lv["stop_loss"] <= liq_f) if long else (lv["stop_loss"] >= liq_f)
+                if bad:
+                    safe = entry_f - 0.8 * abs(entry_f - liq_f) if long else entry_f + 0.8 * abs(entry_f - liq_f)
+                    await self.engine.set_tpsl(symbol=symbol, side=g["direction"], position_id=p.get("positionId"),
+                                               stop_loss=round(safe, 8), sl_stop_type=trig)
+                    lv["stop_loss"] = round(safe, 8)
+                    lv["sl_pct"] = round(abs(entry_f - safe) / entry_f * 100, 3)
+                    await self.broadcast(f"🛡 {symbol} SL was outside liquidation ({liq_f:g}) → moved inside to {safe:g}")
+            except Exception:
+                log.exception("liq guard %s", symbol)
         await self.broadcast(
             f"🚀 ENTRY {symbol} {g['direction']} {lev}x {cfg('SCANNER_MARGIN_MODE').upper()}\n"
             f"Price ~{price:g} | qty {r.get('qty')} | margin ~{margin:.4f} USDT\n"

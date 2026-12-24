@@ -119,3 +119,46 @@ def test_levels_clamp_uses_maintenance_margin_not_just_leverage():
     lv = sc.levels("LONG", 0.009093, tf, 80, 80, 25, mmr=0.0153)
     assert lv["stop_loss"] > 0.008868
     assert lv["sl_pct"] <= 0.8 * (100 / 25 - 1.53) + 1e-9
+
+
+def test_tick_margin_pct_of_available_balance(monkeypatch):
+    monkeypatch.setenv("SCANNER_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
+    monkeypatch.setenv("SCANNER_MARGIN_PCT", "25")
+    eng = _Eng(avail=200)
+    asyncio.run(sc.Scanner(eng, lambda t: asyncio.sleep(0)).tick())
+    assert eng.orders and eng.orders[0]["margin_usdt"] == 50  # 25% of the 200 available
+
+
+class _EngGuard(_Eng):
+    def __init__(self, avail):
+        super().__init__(avail)
+        self.tpsl = []
+
+    async def find_position(self, *a, **k):
+        px = float(await self.last_price("TESTUSDT"))
+        return {"positionId": "p1", "liqPrice": str(px * 0.995), "avgOpenPrice": str(px)}
+
+    async def set_tpsl(self, **kw):
+        self.tpsl.append(kw)
+        return {"ok": True}
+
+
+def test_post_entry_guard_pulls_stop_inside_real_liquidation(monkeypatch):
+    monkeypatch.setenv("SCANNER_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
+    msgs = []
+
+    async def bc(t):
+        msgs.append(t)
+
+    eng = _EngGuard(avail=200)
+    px = float(asyncio.run(eng.last_price("TESTUSDT")))
+    asyncio.run(sc.Scanner(eng, bc).tick())
+    assert eng.tpsl, msgs
+    moved = eng.tpsl[0]["stop_loss"]
+    assert px * 0.995 < moved < px  # between liquidation and entry
+    assert abs(moved - px * 0.996) < 1e-6
+    assert any("moved inside" in m for m in msgs)
