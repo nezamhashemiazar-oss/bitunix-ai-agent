@@ -170,13 +170,25 @@ Without `DATABASE_URL`, attach a Volume at `/app/data` instead, or everything se
 One page, two ways to open it: a Telegram **Mini App** and a normal **browser** tab. It is served by the
 agent itself at `/app` — nothing else to deploy.
 
-- **Live chart** from Bitunix: 1m…1d, candles + volume, EMA 20/50/200, Bollinger, VWAP, RSI, auto support/resistance,
-  pan + pinch-zoom, candle countdown. Your position's **entry, TP, SL and liquidation** are drawn on the chart.
+- **Live chart** from Bitunix: 1m…1d, candles + volume, OpenTick indicators (EMA 20/50/200, SMA 50, Bollinger, VWAP,
+  RSI, MACD, Stochastic, ATR), OpenTick drawing tools, auto support/resistance, pan + pinch-zoom, candle countdown. Your position's **entry, TP, SL and liquidation** are drawn on the chart.
 - **Order book** (15 levels, spread, imbalance), live ticker.
 - **Positions**: PnL / ROI, close 50% / all, edit TP / SL, stop to breakeven — every action asks for a confirmation.
 - **Orders**, **Account / risk**, **Signals** (analysis on one or several timeframes, scanner status), **Journal**.
 - **Chat**: in the browser there is a chat tab; inside Telegram the chat is the bot itself.
 - Live account events (fills, TP/SL hits, notifications) refresh the page by themselves.
+
+What to set (Railway Variables or `.env`):
+
+| Variable | Needed? | What |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | yes (already set) | the bot; also signs the Mini App login |
+| `TELEGRAM_ALLOWED_USER_IDS` | **yes** | your numeric Telegram id; only these ids get into the Mini App |
+| `API_TOKEN` | for the browser | long random secret you paste once in the browser |
+| `WEBAPP_URL` | only off Railway | `https://your-domain/app` (Railway uses its generated domain automatically) |
+| `WEBAPP_MENU_BUTTON` | optional | `on` = menu button opens the web app |
+
+No new database setup: drawings are stored in the same database (a `drawings` table is created by itself).
 
 Open it:
 
