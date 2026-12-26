@@ -1,5 +1,8 @@
 # Bitunix AI Futures Agent
 
+[![Offline tests](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/tests.yml)
+
+
 An AI trading agent wired into your Bitunix futures account. Talk to it on **Telegram**, **Slack**, the **terminal**, or from your own **Android app** over HTTP/WebSocket.
 
 Built straight from the official Bitunix futures docs (snapshot of all 50 pages in `docs_snapshot/`):
