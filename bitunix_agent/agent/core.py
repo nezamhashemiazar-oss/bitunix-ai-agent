@@ -91,6 +91,7 @@ USER NOTES (long-term memory):
 COMMANDS: list[tuple[str, str]] = [
     ("start", "Start - help and quick status"),
     ("help", "Show all menu commands"),
+    ("app", "Open the web app: live chart, positions, signals"),
     ("status", "Account, scanner, kill switch, LLM"),
     ("balance", "Available balance and margins"),
     ("positions", "Open positions (entry, PnL, liquidation)"),

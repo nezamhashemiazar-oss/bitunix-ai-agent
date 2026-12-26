@@ -164,3 +164,29 @@ Domain: Railway > Settings > Networking > Custom domain, target port `8080`. Che
 it shows the WebSocket state, whether keys are set and which database is in use (`db.backend`).
 
 Without `DATABASE_URL`, attach a Volume at `/app/data` instead, or everything set from chat is lost on redeploy.
+
+## Web app (Telegram Mini App + browser)
+
+One page, two ways to open it: a Telegram **Mini App** and a normal **browser** tab. It is served by the
+agent itself at `/app` — nothing else to deploy.
+
+- **Live chart** from Bitunix: 1m…1d, candles + volume, EMA 20/50/200, Bollinger, VWAP, RSI, auto support/resistance,
+  pan + pinch-zoom, candle countdown. Your position's **entry, TP, SL and liquidation** are drawn on the chart.
+- **Order book** (15 levels, spread, imbalance), live ticker.
+- **Positions**: PnL / ROI, close 50% / all, edit TP / SL, stop to breakeven — every action asks for a confirmation.
+- **Orders**, **Account / risk**, **Signals** (analysis on one or several timeframes, scanner status), **Journal**.
+- **Chat**: in the browser there is a chat tab; inside Telegram the chat is the bot itself.
+- Live account events (fills, TP/SL hits, notifications) refresh the page by themselves.
+
+Open it:
+
+1. Railway: *Settings → Networking → Generate Domain* (the app needs a public https address). Restart once.
+   On other hosts set `WEBAPP_URL=https://your-domain/app`.
+2. In Telegram send **/app** to the bot and tap **Open web app**. Sign-in is automatic: Telegram's signed
+   `initData` is checked against `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS`, so only the owner gets in.
+3. In a browser open `https://your-domain/app` and paste `API_TOKEN` once (or open `/app?token=...`).
+
+Optional: `WEBAPP_MENU_BUTTON=on` makes the bot's bottom-left menu button open the web app
+(it replaces the ≡ command list button; commands still work by typing `/`).
+
+The live chart uses its own Bitunix public socket per open page, so it never switches the agent's own kline subscriptions.
