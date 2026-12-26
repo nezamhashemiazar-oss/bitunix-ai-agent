@@ -10,6 +10,7 @@ POST /v1/confirm/{id}         confirm a pending action
 GET  /v1/alerts | /v1/tasks | /v1/journal
 WS   /v1/stream?token=...     live push: notifications, order/position/tpsl/balance events, tickers
 GET  /health                  status (no token)
+GET  /app                     web app / Telegram Mini App (chart, positions, orders, signals) - see webapp.py
 GET  /v1/models               OpenAI-compatible: lists the "j-rock" model
 POST /v1/chat/completions     OpenAI-compatible chat: any app that takes an OpenAI base URL + key
                               (e.g. Agent Trader) can use J-Rock as its brain. Key = API_TOKEN.
@@ -29,6 +30,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..agent.tools import ToolContext
+from .webapp import check_session, install as install_webapp
 
 log = logging.getLogger("bitunix.api")
 
@@ -77,9 +79,12 @@ def build_app(agent) -> Starlette:
 
     def guarded(fn):
         async def handler(req: Request):
-            if token and req.headers.get("authorization", "") != f"Bearer {token}":
+            auth = req.headers.get("authorization", "")
+            bearer = auth[7:] if auth.startswith("Bearer ") else ""
+            session_ok = bool(check_session(agent.settings, bearer))  # web app / Mini App session
+            if token and not session_ok and auth != f"Bearer {token}":
                 return _json({"detail": "bad token"}, 401)
-            if not token and not _local(req.client.host if req.client else ""):
+            if not token and not session_ok and not _local(req.client.host if req.client else ""):
                 # The API can run code (run_shell etc.), so without API_TOKEN it only answers this device.
                 return _json({"detail": "API_TOKEN is not set: remote access is off. Set it in chat: set API_TOKEN=a-long-secret"}, 401)
             try:
@@ -167,7 +172,10 @@ def build_app(agent) -> Starlette:
         return agent.db.journal_rows(limit)
 
     async def stream(ws: WebSocket):
-        if (token and ws.query_params.get("token", "") != token) or (not token and not _local(ws.client.host if ws.client else "")):
+        qtok = ws.query_params.get("token", "")
+        if check_session(agent.settings, qtok):
+            pass
+        elif (token and qtok != token) or (not token and not _local(ws.client.host if ws.client else "")):
             await ws.close(code=4401)
             return
         await ws.accept()
@@ -205,4 +213,5 @@ def build_app(agent) -> Starlette:
         Route("/v1/journal", guarded(journal)),
         WebSocketRoute("/v1/stream", stream),
     ]
+    install_webapp(agent, routes, guarded, _json, _body)
     return Starlette(routes=routes)

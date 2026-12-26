@@ -6,11 +6,12 @@ import time
 import logging
 import os
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Update, WebAppInfo
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from ..agent.core import COMMANDS
+from .webapp import public_url
 
 log = logging.getLogger("bitunix.telegram")
 
@@ -49,6 +50,7 @@ class TelegramInterface:
         self.app.add_handler(CommandHandler("start", self.start))
         self.app.add_handler(CommandHandler("help", self.start))
         self.app.add_handler(CommandHandler("id", self.show_id))
+        self.app.add_handler(CommandHandler("app", self.open_app))
         self.app.add_handler(CommandHandler("status", self.cmd("/status")))
         self.app.add_handler(CommandHandler("positions", self.cmd("/positions")))
         self.app.add_handler(CommandHandler("kill", self.cmd("/kill")))
@@ -57,7 +59,7 @@ class TelegramInterface:
         for c in ("set", "settings", "restart"):
             self.app.add_handler(CommandHandler(c, self.on_text))
         # every other menu command goes through the agent's deterministic _local_command handling
-        handled = {"start", "help", "id", "status", "positions", "kill", "dryrun", "reset", "set", "settings", "restart"}
+        handled = {"start", "help", "app", "id", "status", "positions", "kill", "dryrun", "reset", "set", "settings", "restart"}
         for name, _desc in COMMANDS:
             if name not in handled:
                 self.app.add_handler(CommandHandler(name, self.on_text))
@@ -85,6 +87,18 @@ class TelegramInterface:
             return
         self.agent.db.register_chat(f"tg:{update.effective_chat.id}", "telegram", str(update.effective_chat.id))
         await update.message.reply_text(f"{self.agent.settings.agent_name} online.\n\n{HELP}")
+
+    async def open_app(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if not self.ok(update):
+            return
+        url = public_url()
+        if not url:
+            await update.message.reply_text(
+                "The web app needs a public https address. On Railway: Settings > Networking > Generate Domain "
+                "(then restart), or set WEBAPP_URL=https://your-domain/app.")
+            return
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("📈 Open web app", web_app=WebAppInfo(url=url))]])
+        await update.message.reply_text(f"Live chart, positions, orders and signals.\nIn a browser: {url}", reply_markup=kb)
 
     async def show_id(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         uid = update.effective_user.id
@@ -150,6 +164,13 @@ class TelegramInterface:
                     await self.app.bot.set_my_commands([BotCommand(n, d) for n, d in COMMANDS])
                 except Exception as e:  # noqa: BLE001 - the menu is a nicety; polling must not die for it
                     log.warning("set_my_commands failed: %s", e)
+                url = public_url()
+                if url and (os.getenv("WEBAPP_MENU_BUTTON") or "").lower() in ("1", "on", "true", "yes"):
+                    # opt-in: the bottom-left menu button opens the Mini App (replaces the ≡ command list button)
+                    try:
+                        await self.app.bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="App", web_app=WebAppInfo(url=url)))
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("set_chat_menu_button failed: %s", e)
                 self.ready = True
                 me = self.app.bot.username
                 print(f"Telegram: connected as @{me}")
