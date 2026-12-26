@@ -443,13 +443,19 @@ class TradingEngine:
                 args.update(slPrice=sl, slStopType=sl_stop_type)
             try:
                 if existing:
-                    res = await self.rest.modify_position_tpsl_order(**args)
+                    # Bitunix drops the side we leave out of a modify: moving only the SL (breakeven, trailing)
+                    # used to delete the TP. Always resend the side that is not changing.
+                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing))
                     return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
                 res = await self.rest.place_position_tpsl_order(**args)
                 return {"ok": True, "method": "place_position_tpsl_order", "result": res}
             except BitunixAPIError as e:
                 if not existing and e.code in (10002, 30011, 40004):
-                    res = await self.rest.modify_position_tpsl_order(**args)  # one position TP/SL per position: modify it
+                    try:  # one position TP/SL per position: modify it, keeping its other side
+                        existing = await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or []
+                    except Exception:
+                        existing = []
+                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing))
                     return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
                 raise
         q = D(qty) if qty is not None else D(pos["qty"]) * D(percent if percent is not None else 100) / 100
@@ -465,6 +471,24 @@ class TradingEngine:
                 args["slOrderPrice"] = rules.round_price(sl_order_price or sl)
         res = await self.rest.place_tpsl_order(**args)
         return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res}
+
+    @staticmethod
+    def _keep_other_side(args: dict, existing: list) -> dict:
+        """Copy the TP (or SL) of the position-level TP/SL order into a modify that only changes the other side.
+        Only whole-position orders (no tpQty/slQty) are read, so a partial TP ladder is never merged in."""
+        out = dict(args)
+        whole = [o for o in existing or [] if not o.get("tpQty") and not o.get("slQty")]
+        def val(o, k):
+            v = o.get(k)
+            return None if v in (None, "", "0", 0) else v
+        for o in whole:
+            if "tpPrice" not in out and val(o, "tpPrice") is not None:
+                out["tpPrice"] = val(o, "tpPrice")
+                out["tpStopType"] = o.get("tpStopType") or "MARK_PRICE"
+            if "slPrice" not in out and val(o, "slPrice") is not None:
+                out["slPrice"] = val(o, "slPrice")
+                out["slStopType"] = o.get("slStopType") or "MARK_PRICE"
+        return out
 
     async def set_tp_ladder(self, *, symbol: str, prices, percents=None, side: str | None = None,
                             position_id: str | None = None, tp_stop_type: str = "MARK_PRICE", stop_loss=None,
