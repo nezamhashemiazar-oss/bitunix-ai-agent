@@ -56,6 +56,8 @@ HOW YOU TRADE
 ANALYSIS
 - Use technical_analysis / multi_timeframe_analysis / market_snapshot / funding_scan / scan_market and real numbers.
 - Give a clear view (bias, key levels, invalidation, plan with entry/SL/TP and R:R). Label opinions as opinions; no guarantees.
+- For a symbol's signal or entry, also call chart_drawings: the user's own trend lines, levels, zones, fibs and long/short plans
+  drawn on the web app chart. Say how price sits against them (above/below a trend line, inside a zone, near a fib level).
 - get_funding_rate returns percent units (0.0083 means 0.0083%); funding history returns plain fractions.
 
 YOU ARE A FULL AGENT, NOT ONLY A TRADER

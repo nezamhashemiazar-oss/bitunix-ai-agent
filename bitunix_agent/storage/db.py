@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS confirmations (id TEXT PRIMARY KEY, chat_id TEXT, too
 CREATE TABLE IF NOT EXISTS trailing (position_id TEXT PRIMARY KEY, chat_id TEXT, symbol TEXT, side TEXT, callback_pct REAL, activation_price REAL, best_price REAL, active INTEGER, created REAL);
 CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS chats (chat_id TEXT PRIMARY KEY, channel TEXT, address TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS drawings (symbol TEXT PRIMARY KEY, data TEXT, ts REAL);
 """
 
 
@@ -165,3 +166,23 @@ class DB:
 
     def delete_note(self, key: str):
         self._x("DELETE FROM notes WHERE key=?", (key,))
+
+    # ---------------------------------------------------------------- chart drawings (web app)
+    def set_drawings(self, symbol: str, items: list):
+        self._x("INSERT OR REPLACE INTO drawings VALUES (?,?,?)", (symbol, json.dumps(items), time.time()))
+
+    def drawings(self, symbol: str) -> list:
+        rows = self._x("SELECT data FROM drawings WHERE symbol=?", (symbol,))
+        try:
+            return json.loads(rows[0]["data"]) if rows else []
+        except (ValueError, TypeError, KeyError):
+            return []
+
+    def all_drawings(self) -> dict[str, list]:
+        out = {}
+        for r in self._x("SELECT symbol, data FROM drawings"):
+            try:
+                out[r["symbol"]] = json.loads(r["data"])
+            except (ValueError, TypeError):
+                pass
+        return out

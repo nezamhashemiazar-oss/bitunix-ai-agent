@@ -330,6 +330,22 @@ def build_tools() -> dict[str, Tool]:
         ws = ctx.services.ws
         return {"balance": ws.balance, "positions": ws.positions, "orders": ws.orders, "tpsl": ws.tpsl, "status": ws.status()}
 
+    @add("chart_drawings", "Lines and zones the USER drew on the web app chart (trend lines, rays, horizontal levels, "
+         "rectangles/zones, fibonacci, long/short plans, notes) with where each one is NOW: line level at this moment, "
+         "price above/below and distance %, zone in/out, fib level prices, plan R:R. Call it for signals/entries on a symbol "
+         "and treat these as the user's own support/resistance and trade plans.", _obj({"symbol": S}, ["symbol"]))
+    async def _drawings(ctx, symbol):
+        from ..engine.drawings import describe
+        sym = normalize_symbol(symbol)
+        items = ctx.services.db.drawings(sym)
+        if not items:
+            return {"symbol": sym, "drawings": [], "note": "no drawings on this symbol (draw them on the web app chart: /app)"}
+        try:
+            price = float(await ctx.services.engine.last_price(sym))
+        except Exception:
+            price = None
+        return {"symbol": sym, "last_price": price, "drawings": describe(items, price)}
+
     # ---------------- alerts & schedules
     @add("create_alert", "Notify the user when a condition is met. kind: price (last), mark, funding, pnl (unrealized PnL of the symbol).",
          _obj({"symbol": S, "kind": {"type": "string", "enum": ["price", "mark", "funding", "pnl"]}, "op": {"type": "string", "enum": [">=", "<="]},

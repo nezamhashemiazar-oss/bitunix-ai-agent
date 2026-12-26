@@ -190,3 +190,11 @@ Optional: `WEBAPP_MENU_BUTTON=on` makes the bot's bottom-left menu button open t
 (it replaces the ≡ command list button; commands still work by typing `/`).
 
 The live chart uses its own Bitunix public socket per open page, so it never switches the agent's own kline subscriptions.
+
+### Chart: OpenTick indicators + drawing tools
+
+The web app chart computes its indicators with the OpenTick browser engine (`webapp_static/opentick-engine.js`, MIT, by @RitOnchain): EMA 20/50/200, SMA 50, Bollinger 20/2, session VWAP, RSI 14, MACD 12/26/9, Stochastic 14/3, ATR 14, all live on the Bitunix kline stream.
+
+Tap **✎ Draw** for OpenTick's drawing tools: trend line, ray, extended line, horizontal level, vertical line, zone (rectangle), Fibonacci, long/short plan (entry/SL/TP with R:R), measure and text, with a magnet that snaps to candle O/H/L/C. Tap a drawing to move it, recolor, label, delete, or turn on a 🔔 alert (horizontal, trend, ray and extended lines): the bot messages you once when price crosses it.
+
+Drawings are saved on the server per symbol (`GET/PUT /v1/webapp/drawings/{symbol}`) and the agent reads them with the `chart_drawings` tool, so a signal request uses your own trend lines, levels, zones, fibs and plans (where each line is right now, above/below, distance %).

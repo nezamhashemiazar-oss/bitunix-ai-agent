@@ -9,6 +9,7 @@ Routes (added to the HTTP API app):
   GET  /app                      the single-file web app (no secrets in it)
   POST /v1/webapp/auth           {"initData": "..."} -> {"token", "user", "exp"}
   GET  /v1/webapp/config         agent name, dry-run, watch symbols, symbols with positions
+  GET/PUT /v1/webapp/drawings/{symbol}  chart drawings (trend/ray/hline/zone/fib/long-short) the agent can read
   GET  /v1/webapp/scanner        scanner status and last signals (same text as /scanner)
   GET  /v1/klines/{symbol}       ?interval=15m&limit=600 closed candles, oldest first (REST, paged by 200)
   WS   /v1/market?symbol=&interval=&token=   live relay of Bitunix public kline + depth_book15 + ticker
@@ -27,7 +28,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse
+from starlette.responses import HTMLResponse, Response
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..exchange.constants import INTERVAL_MS, ws_kline_channel
@@ -36,6 +37,7 @@ from ..exchange.symbols import normalize_symbol
 log = logging.getLogger("bitunix.webapp")
 
 PAGE = Path(__file__).with_name("webapp_static") / "index.html"
+OT_ENGINE = PAGE.with_name("opentick-engine.js")  # OpenTick browser engine (MIT, @RitOnchain): indicators
 SESSION_TTL = 7 * 24 * 3600
 INIT_DATA_MAX_AGE = 24 * 3600
 WEBAPP_CHAT_ID = "webapp"
@@ -263,11 +265,34 @@ def install(agent, routes: list, guarded, json_resp, body_of):
             stop.set()
             task.cancel()
 
-    routes[:0] = [Route("/app", page), Route("/app/", page)]
+    async def engine_js(req: Request):
+        try:
+            js = OT_ENGINE.read_text(encoding="utf-8")
+        except OSError:
+            return HTMLResponse("engine missing", status_code=404)
+        return Response(js, media_type="application/javascript", headers={"Cache-Control": "public, max-age=3600"})
+
+    async def drawings(req: Request):
+        from ..engine.drawings import clean
+        sym = normalize_symbol(req.path_params["symbol"])
+        if req.method == "PUT":
+            b = await body_of(req)
+            old = {d["id"]: d for d in agent.db.drawings(sym)}
+            items = clean(b.get("items"))
+            for d in items:  # keep the server's "fired" mark unless the page re-armed the alert
+                o = old.get(d["id"])
+                if o and o.get("fired") and d.get("alert") and not b.get("rearm"):
+                    d["fired"] = o["fired"]
+            agent.db.set_drawings(sym, items)
+            return {"ok": True, "symbol": sym, "count": len(items), "items": items}
+        return {"symbol": sym, "items": agent.db.drawings(sym)}
+
+    routes[:0] = [Route("/app", page), Route("/app/", page), Route("/app/opentick-engine.js", engine_js)]
     routes += [
         Route("/v1/webapp/auth", auth, methods=["POST"]),
         Route("/v1/webapp/config", guarded(config)),
         Route("/v1/klines/{symbol}", guarded(klines)),
         Route("/v1/webapp/scanner", guarded(scanner)),
+        Route("/v1/webapp/drawings/{symbol}", guarded(drawings), methods=["GET", "PUT"]),
         WebSocketRoute("/v1/market", market),
     ]

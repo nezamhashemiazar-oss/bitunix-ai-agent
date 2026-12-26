@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 log = logging.getLogger("bitunix.db")
 
 # Primary key of every table that uses INSERT OR REPLACE (the key is always the first value inserted).
-REPLACE_KEYS = {"chats": "chat_id", "trailing": "position_id", "notes": "key", "kv_settings": "name", "kv_files": "path"}
+REPLACE_KEYS = {"chats": "chat_id", "trailing": "position_id", "notes": "key", "kv_settings": "name", "kv_files": "path", "drawings": "symbol"}
 
 
 def database_url() -> str:

@@ -78,9 +78,37 @@ class Monitor:
                     if hit:
                         self.db.fire_alert(a["id"], bool(a["repeat"]))
                         await self._broadcast(f"🔔 Alert {a['id']}: {a['symbol']} {a['kind']} {cur} {a['op']} {v}. {a['note'] or ''}".strip(), a["chat_id"])
+                await self._drawing_alerts()
             except Exception:
                 log.exception("alerts loop")
             await asyncio.sleep(self.poll)
+
+    async def _drawing_alerts(self):
+        """Alerts on lines drawn in the web app (horizontal, trend, ray, extended): fire once when price crosses."""
+        from .drawings import crossed
+        prev = self.__dict__.setdefault("_draw_prev", {})
+        for sym, items in self.db.all_drawings().items():
+            armed = [d for d in items if d.get("alert") and not d.get("fired")]
+            if not armed:
+                prev.pop(sym, None)
+                continue
+            cur = float(await self._price(sym))
+            last, prev[sym] = prev.get(sym), cur
+            if last is None:
+                continue
+            now = time.time() * 1000
+            changed = False
+            for d in armed:
+                lvl = crossed(d, last, cur, now)
+                if lvl is None:
+                    continue
+                d["fired"] = time.time()
+                changed = True
+                name = {"hline": "level", "trend": "trend line", "ray": "ray", "ext": "line"}.get(d["type"], d["type"])
+                await self._broadcast(f"🔔 {sym} crossed your {name}{' ' + d['label'] if d.get('label') else ''} at {lvl:.6g} "
+                                      f"({'up' if cur > last else 'down'}, price {cur:.6g}).", None)
+            if changed:
+                self.db.set_drawings(sym, items)
 
     # ---------------------------------------------------------------- trailing stops
     async def _trailing_loop(self):
