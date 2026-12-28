@@ -300,9 +300,13 @@ def build_tools() -> dict[str, Tool]:
     async def _liq(ctx, **a):
         return await ctx.services.engine.estimate_liquidation(**a)
 
-    @add("account_overview", "Balance, positions, open orders, TP/SL orders, risk status, dry-run flag in one call.", _obj({}))
-    async def _ov(ctx):
-        return await ctx.services.engine.overview()
+    @add("account_overview", "Balance, positions, open orders, TP/SL orders, risk status, dry-run flag in one call. "
+         "Optional symbol/sub_account_id/include_sub_accounts scope the positions list (official get_pending_positions: "
+         "with sub_account_id only that sub-account's positions; without it, main + accessible sub-accounts).",
+         _obj({"symbol": S, "sub_account_id": I, "include_sub_accounts": B}))
+    async def _ov(ctx, symbol=None, sub_account_id=None, include_sub_accounts=None):
+        return await ctx.services.engine.overview(symbol=symbol, sub_account_id=sub_account_id,
+                                                  include_sub_accounts=include_sub_accounts)
 
     @add("market_snapshot", "Price, mark/index, 24h stats, funding, spread, order-book imbalance and trading rules for a symbol.",
          _obj({"symbol": S}, ["symbol"]))

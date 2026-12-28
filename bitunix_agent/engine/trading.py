@@ -94,8 +94,15 @@ class TradingEngine:
             pass
         return getattr(self.rest, "position_mode", "HEDGE") or "HEDGE"
 
-    async def positions(self, symbol: str | None = None) -> list[dict]:
-        kw = {"symbol": normalize_symbol(symbol)} if symbol else {}
+    async def positions(self, symbol: str | None = None, sub_account_id=None, include_sub_accounts=None) -> list[dict]:
+        """Official get_pending_positions. Docs: with subAccountId returns that sub-account's positions only;
+        without it returns the main account plus all sub-accounts the API key can access.
+        includeSubAccounts toggles the sub-account query."""
+        kw: dict[str, Any] = {"symbol": normalize_symbol(symbol)} if symbol else {}
+        if sub_account_id is not None:
+            kw["subAccountId"] = sub_account_id
+        if include_sub_accounts is not None:
+            kw["includeSubAccounts"] = include_sub_accounts
         return await self.rest.get_pending_positions(**kw) or []
 
     async def find_position(self, symbol: str, side: str | None = None, position_id: str | None = None) -> dict | None:
@@ -120,9 +127,12 @@ class TradingEngine:
         t = await self.rest.get_tickers(symbols=symbol)
         return D(t[0]["lastPrice"])
 
-    async def overview(self) -> dict:
+    async def overview(self, symbol: str | None = None, sub_account_id=None, include_sub_accounts=None) -> dict:
+        # sub-account params apply to the positions list only (official get_pending_positions semantics);
+        # account/orders below stay the main account's.
         acct, pos, orders, tpsl = await asyncio.gather(
-            self.account(), self.positions(), self.rest.get_pending_orders(limit=100),
+            self.account(), self.positions(symbol=symbol, sub_account_id=sub_account_id,
+                                            include_sub_accounts=include_sub_accounts), self.rest.get_pending_orders(limit=100),
             self.rest.get_pending_tpsl_orders(limit=100), return_exceptions=True)
         def ok(x):
             return {"error": str(x)} if isinstance(x, Exception) else x
