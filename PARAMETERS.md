@@ -36,6 +36,7 @@ Rules: `{'rule': 'max', 'field': 'limit', 'value': 100}`
 Response: `orderList`, `>id`, `>positionId`, `>symbol`, `>base`, `>quote`, `>tpPrice`, `>tpStopType`, `>slPrice`, `>slStopType`, `>tpOrderType`, `>tpOrderPrice`, `>slOrderType`, `>slOrderPrice`, `>tpQty`, `>slQty`, `>status`, `>ctime`, `>triggerTime`, `total`
 
 > The official response example is copy-pasted from positions; the response table (orderList/total) is authoritative.
+> side and positionMode are int32 per the official table; their numeric codes are not documented — omit them unless you know the live codes.
 
 ### `get_pending_tpsl_orders` — GET `/api/v1/futures/tpsl/get_pending_orders`
 10 req/s per uid · signed · tool `api_get_pending_tpsl_orders` · [docs](https://www.bitunix.com/api-docs/futures/tp_sl/get_pending_tp_sl_order.html)

@@ -200,6 +200,19 @@ class BitunixWS:
     async def subscribe(self, symbol: str, ch: str):
         if ch not in WS_PUBLIC_CHANNELS and ch not in WS_KLINE_CHANNELS:
             raise ValueError(f"unknown public channel {ch!r}")
+        if ch == "tickers":
+            # all-symbols channel: the official subscribe args carry no symbol for it
+            key = ("", ch)
+            for c in self._public:
+                if key in c.subs:
+                    return
+            c = self._shard_for_new()
+            c.subs[key] = {"ch": ch}
+            if c.connected.is_set():
+                await c._send_subs("subscribe", [{"ch": ch}])
+            return
+        if not symbol:
+            raise ValueError(f"symbol required for channel {ch!r} (only tickers is symbol-less)")
         key = (symbol.upper(), ch)
         for c in self._public:
             if key in c.subs:

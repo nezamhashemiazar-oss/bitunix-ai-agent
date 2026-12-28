@@ -215,7 +215,9 @@ def normalize(key: str, data: Any) -> Any:
         data.sort(key=lambda c: c["time"] if isinstance(c["time"], int) else 0)  # oldest -> newest
     elif key in ("get_funding_rate",) and isinstance(data, list):
         data = data[0] if len(data) == 1 else data
-    elif key in ("get_single_account", "get_leverage_margin_mode") and isinstance(data, list) and len(data) == 1:
+    elif key in ("get_single_account", "get_leverage_margin_mode", "change_position_mode", "change_leverage") \
+            and isinstance(data, list) and len(data) == 1:
+        # official response examples wrap these single objects in a one-item list: [{"positionMode":"HEDGE"}]
         data = data[0]
     elif key == "get_depth" and isinstance(data, dict):
         for side in ("asks", "bids"):

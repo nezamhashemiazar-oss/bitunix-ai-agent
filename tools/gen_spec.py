@@ -150,7 +150,8 @@ OVERRIDES: dict[str, dict] = {
     "get_pending_tpsl_orders": {"rules": [{"rule": "max", "field": "limit", "value": 100}],
                                 "notes": ["side and positionMode are int32 per the official table; their numeric codes are not documented."]},
     "get_history_tpsl_orders": {"rules": [{"rule": "max", "field": "limit", "value": 100}],
-                                "notes": ["The official response example is copy-pasted from positions; the response table (orderList/total) is authoritative."]},
+                                "notes": ["The official response example is copy-pasted from positions; the response table (orderList/total) is authoritative.",
+                                          "side and positionMode are int32 per the official table; their numeric codes are not documented — omit them unless you know the live codes."]},
     "place_tpsl_order": {
         "enums": ORDER_TPSL_ENUMS,
         "rules": [

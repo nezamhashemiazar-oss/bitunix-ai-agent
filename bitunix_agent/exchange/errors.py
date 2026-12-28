@@ -85,6 +85,14 @@ ERROR_CODES: dict[int, str] = {
     40008: "After the transfer, the account balance will be less than the order amount, please enter again.",
 }
 
+# Codes the live API returns (and endpoint pages show in their examples) but that are absent from the official
+# ErrorCode table above — kept separate so ERROR_CODES stays exactly the documented table (test_spec_vs_docs).
+# 200014 is shown in the change_position_mode page's own response example; do not confuse it with 20014 above
+# ("Account deleted") — the extra digit is a different code.
+LIVE_ERROR_CODES: dict[int, str] = {
+    200014: "Existing positions or orders, unable to switch holding mode.",
+}
+
 # Codes where the request was certainly NOT executed and an automatic retry is safe, even for POST.
 RETRYABLE_CODES = {10001, 10005, 10006, 10009, 10011}
 RATE_LIMIT_CODES = {10005, 10006}
@@ -107,6 +115,7 @@ FIX_HINTS: dict[int, str] = {
     20007: "Order not found yet; wait a moment or check history orders.",
     20008: "Amount too small/large. Check minTradeVolume and basePrecision in get_trading_pairs.",
     20009: "Close all positions and cancel orders before switching position mode.",
+    200014: "Existing positions or orders block the mode switch (live code from the change_position_mode example). Close all positions and cancel all open orders first, then retry.",
     20012: "Symbol not tradable now (symbolStatus not OPEN or isApiSupported false).",
     20015: "Symbol not supported via API.",
     20016: "batch_order accepts max 5 orders per request; split into chunks.",
@@ -129,6 +138,47 @@ FIX_HINTS: dict[int, str] = {
     30039: "Split the order into smaller chunks.",
     30041: "Trigger price must be > 0.",
     30042: "clientId already used; generate a new one.",
+    # --- every remaining official code gets a fix hint too, so the agent can self-correct on any of them ---
+    10001: "Network error. For GETs retry; for POSTs the request may have reached the exchange — check get_order_detail(clientId=...) before resending.",
+    10005: "Rate limited (too many requests). Slow down and retry after a short backoff; the client limiter already spaces calls at 90% of the official per-endpoint limit.",
+    10006: "Request too frequent. Back off and retry; do not burst parallel calls to the same endpoint.",
+    10009: "Another order operation is in progress. Wait briefly and retry the same call.",
+    20004: "Trader/account eligibility insufficient for this operation. Check the futures account status and available balance (get_single_account), or use an account allowed to trade futures.",
+    20010: "Coupon activation conditions not met: available futures balance is below the required threshold. Add funds to the futures account first.",
+    20011: "Account is not allowed to trade. Check futures account status/permissions on bitunix.com; trading may be restricted for this account.",
+    20013: "A pending account-deletion request disables this function. Cancel the deletion request or use a different account.",
+    20014: "Account deleted. Use a different Bitunix account/API key.",
+    30002: "Price is below the liquidation price. Raise the (limit) price above liquidation, or lower leverage / add margin.",
+    30003: "Price is above the liquidation price. Lower the (limit) price below liquidation, or lower leverage.",
+    30011: "Abnormal order status. Refresh the order with get_order_detail/get_pending_orders and only modify or cancel an order that is NEW or PART_FILLED.",
+    30012: "Already in favorites. No trading action needed; this code does not come from the futures endpoints used here.",
+    30020: "TP trigger must be HIGHER than mark price (the message gives the bound). Raise tpPrice above mark for a LONG take-profit.",
+    30021: "TP trigger must be LOWER than mark price. Lower tpPrice below mark for a SHORT take-profit.",
+    30022: "SL trigger must be HIGHER than mark price. Raise slPrice above mark for a SHORT stop-loss.",
+    30023: "SL trigger must be LOWER than mark price. Lower slPrice below mark for a LONG stop-loss.",
+    30024: "SL trigger must be LOWER than liquidation price. Move slPrice below liqPrice (SHORT), or reduce leverage.",
+    30025: "SL trigger must be HIGHER than liquidation price. Move slPrice above liqPrice (LONG), or reduce leverage.",
+    30026: "TP price must be greater than last price (LONG). Raise tpPrice above last price.",
+    30027: "TP price must be greater than mark price (LONG). Raise tpPrice above mark price.",
+    30028: "SL price must be less than last price (LONG). Lower slPrice below last price.",
+    30029: "SL price must be less than mark price (LONG). Lower slPrice below mark price.",
+    30030: "SL price must be greater than last price (SHORT). Raise slPrice above last price.",
+    30031: "SL price must be greater than mark price (SHORT). Raise slPrice above mark price.",
+    30032: "TP price must be less than last price (SHORT). Lower tpPrice below last price.",
+    30033: "TP price must be less than mark price (SHORT). Lower tpPrice below mark price.",
+    30034: "TP price must be less than mark price (SHORT). Lower tpPrice below mark price.",
+    30035: "SL price must be greater than the trigger price (the message gives the bound). Raise slPrice above it.",
+    30036: "TP price must be greater than the trigger price (the message gives the bound). Raise tpPrice above it.",
+    30037: "TP price must be greater than the trigger price (the message gives the bound). Raise tpPrice above it.",
+    30040: "Futures trading is prohibited for this account/symbol. This cannot be fixed by changing parameters; check account restrictions or contact Bitunix support.",
+    40001: "Cancel all open orders and close all positions before cancelling lead trading.",
+    40002: "Lead amount is below the minimum limit. Increase the amount above the lead-trading minimum.",
+    40003: "Lead order amount exceeds the limit. Reduce the amount to within the lead-trading limits.",
+    40004: "Duplicate operation. Refresh state (positions/orders) — the previous identical operation was already applied; do not resend blindly.",
+    40005: "Action unavailable for this user type. This account type cannot perform this operation.",
+    40006: "Sub-account limit reached. Close/remove a sub-account or use the main account.",
+    40007: "Share settlement is being processed. Wait briefly and retry later.",
+    40008: "After this transfer the balance would fall below the order amount. Reduce the transfer/order amount or add funds first.",
 }
 
 
@@ -156,7 +206,7 @@ class BitunixAPIError(BitunixError):
         self.endpoint = endpoint
         self.request = request or {}
         self.http_status = http_status
-        self.official = ERROR_CODES.get(self.code, "Unknown error code")
+        self.official = ERROR_CODES.get(self.code) or LIVE_ERROR_CODES.get(self.code, "Unknown error code")
         self.hint = FIX_HINTS.get(self.code, "")
         super().__init__(f"[{code}] {msg} ({self.official}) @ {endpoint}" + (f" | fix: {self.hint}" if self.hint else ""))
 

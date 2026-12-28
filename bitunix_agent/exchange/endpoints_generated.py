@@ -39,6 +39,7 @@ class GeneratedEndpoints:
             skip (int, optional): skip order count default: 0
             limit (int, optional): Number of queries: Maximum: 100, default: 10
         Note: The official response example is copy-pasted from positions; the response table (orderList/total) is authoritative.
+        Note: side and positionMode are int32 per the official table; their numeric codes are not documented — omit them unless you know the live codes.
         """
         params = {'symbol': symbol, 'side': side, 'positionMode': positionMode, 'startTime': startTime, 'endTime': endTime, 'skip': skip, 'limit': limit}
         return await self.call('get_history_tpsl_orders', {k: v for k, v in params.items() if v is not None})

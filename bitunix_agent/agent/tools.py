@@ -149,8 +149,8 @@ def build_tools() -> dict[str, Tool]:
     }
 
     @add("open_position", "Open a LONG or SHORT futures position the smart way: sizes from qty/notional/margin/risk, rounds to the "
-         "symbol's precision, sets leverage & margin mode if needed, validates TP/SL direction, HEDGE mode (tradeSide OPEN), "
-         "splits oversize orders. Attach TP/SL in the same call.", _obj(trade_props, ["symbol", "side"]), mutating=True)
+         "symbol's precision, sets leverage & margin mode if needed, validates TP/SL direction, follows the account position "
+         "mode (HEDGE: tradeSide OPEN; ONE_WAY: no tradeSide), splits oversize orders. Attach TP/SL in the same call.", _obj(trade_props, ["symbol", "side"]), mutating=True)
     async def _open(ctx, **a):
         ladder = a.pop("take_profits", None)
         if isinstance(a.get("take_profit"), (list, tuple)):
@@ -230,6 +230,59 @@ def build_tools() -> dict[str, Tool]:
     async def _ladder(ctx, **a):
         return await ctx.services.engine.ladder_orders(**a)
 
+    # ----- official endpoints the smart engine previously never called (reachable before only via raw api_*)
+    @add("order_detail", "Official get_order_detail: full detail of one order by order_id or client_id (one of them required).",
+         _obj({"order_id": S, "client_id": S}, []))
+    async def _odetail(ctx, order_id=None, client_id=None):
+        return await ctx.services.engine.order_detail(order_id=order_id, client_id=client_id)
+
+    @add("funding_history", "Official get_funding_rate_history for a symbol: past funding rates with mark price and settle time "
+         "(limit max 200).",
+         _obj({"symbol": S, "start_time": I, "end_time": I, "limit": I}, ["symbol"]))
+    async def _fundhist(ctx, symbol, start_time=None, end_time=None, limit=None):
+        return await ctx.services.engine.funding_history(symbol, start_time=start_time, end_time=end_time, limit=limit)
+
+    @add("cancel_tpsl_order", "Cancel one pending TP/SL order (official cancel_tpsl_order; confirm on the tpsl WebSocket channel).",
+         _obj({"symbol": S, "order_id": S}, ["symbol", "order_id"]), mutating=True)
+    async def _ctpsl(ctx, symbol, order_id):
+        return await ctx.services.engine.cancel_tpsl(symbol=symbol, order_id=order_id)
+
+    @add("modify_tpsl_order", "Modify an existing TP/SL order by its order_id (official modify_tpsl_order): give tp_price and/or "
+         "sl_price plus tp_qty and/or sl_qty; LIMIT trigger orders also need tp_order_price/sl_order_price.",
+         _obj({"order_id": S, "tp_price": N, "sl_price": N,
+               "tp_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
+               "sl_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
+               "tp_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
+               "sl_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
+               "tp_order_price": N, "sl_order_price": N, "tp_qty": N, "sl_qty": N}, ["order_id"]), mutating=True)
+    async def _mtpsl(ctx, order_id, **a):
+        return await ctx.services.engine.modify_tpsl(order_id=order_id, **a)
+
+    @add("modify_order", "Modify a pending order (official modify_order) by order_id or client_id: new qty and price are "
+         "required; TP/SL fields optional. A successful response does not guarantee the modification — the result reports "
+         "whether the order WebSocket state confirms it (ws_verified). Give symbol to round qty/prices to the symbol rules.",
+         _obj({"order_id": S, "client_id": S, "qty": N, "price": N, "symbol": S, "tp_price": N, "sl_price": N,
+               "tp_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
+               "sl_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
+               "tp_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
+               "sl_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
+               "tp_order_price": N, "sl_order_price": N}, ["qty", "price"]), mutating=True)
+    async def _mord(ctx, **a):
+        return await ctx.services.engine.modify_order(**a)
+
+    @add("adjust_position_margin", "Add (amount>0) or remove (amount<0) margin on an isolated-margin position (official "
+         "adjust_position_margin, isolated mode only; give side or position_id). Refuses on CROSS symbols.",
+         _obj({"symbol": S, "amount": N, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "position_id": S},
+              ["symbol", "amount"]), mutating=True)
+    async def _adjmg(ctx, symbol, amount, side=None, position_id=None):
+        return await ctx.services.engine.adjust_margin(symbol=symbol, amount=amount, side=side, position_id=position_id)
+
+    @add("set_position_mode", "Switch the account position mode ONE_WAY<->HEDGE (official change_position_mode). Docs: fails "
+         "while any position or order exists — this tool checks first and refuses with the reason instead of sending.",
+         _obj({"mode": {"type": "string", "enum": ["ONE_WAY", "HEDGE"]}}, ["mode"]), mutating=True)
+    async def _setpm(ctx, mode):
+        return await ctx.services.engine.set_position_mode(mode)
+
     @add("calc_position_size", "Compute the exact order qty (rounded to the symbol rules) without trading.",
          _obj({"symbol": S, "price": N, "qty": N, "notional_usdt": N, "margin_usdt": N, "leverage": I, "risk_usdt": N, "risk_pct": N,
                "stop_loss": N}, ["symbol"]))
@@ -305,14 +358,20 @@ def build_tools() -> dict[str, Tool]:
                 "note": "net = realizedPNL - fee + funding (realizedPNL excludes fee and funding per docs)."}
 
     # ---------------- live websocket data
-    @add("live_subscribe", "Subscribe to a live WebSocket channel: ticker, tickers, price, trade, depth_books, depth_book1/5/15, "
-         "or kline (give interval + price_type market|mark).",
-         _obj({"symbol": S, "channel": S, "interval": S, "price_type": {"type": "string", "enum": ["market", "mark"]}}, ["symbol", "channel"]))
-    async def _wsub(ctx, symbol, channel, interval=None, price_type="market"):
+    @add("live_subscribe", "Subscribe to a live WebSocket channel: ticker, tickers (all symbols, no symbol needed), price, trade, "
+         "depth_books, depth_book1/5/15, or kline (give interval + price_type market|mark).",
+         _obj({"symbol": S, "channel": S, "interval": S, "price_type": {"type": "string", "enum": ["market", "mark"]}}, ["channel"]))
+    async def _wsub(ctx, channel, symbol=None, interval=None, price_type="market"):
         ws = ctx.services.ws
-        if channel == "kline":
+        if channel == "tickers":  # all-symbols channel: subscribed without a symbol (official docs)
+            await ws.subscribe("", channel)
+        elif channel == "kline":
+            if not symbol:
+                return {"ok": False, "problems": ["kline subscription needs a symbol"]}
             await ws.subscribe_kline(normalize_symbol(symbol), interval or "1m", price_type)
         else:
+            if not symbol:
+                return {"ok": False, "problems": [f"channel {channel} needs a symbol (only tickers is symbol-less)"]}
             await ws.subscribe(normalize_symbol(symbol), channel)
         return {"ok": True, "subscriptions": ws.public_subscriptions()}
 

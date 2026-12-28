@@ -77,7 +77,9 @@ def ws_login_args(api_key: str, secret_key: str, *, offset_ms: int = 0) -> dict[
 
 def ws_params_sign(params: Mapping[str, Any], secret_key: str) -> str:
     """Generic WS params signature (common/sign 'WebSocket API Signature'): sort every field except sign,
-    concatenate key+value with no spaces; digest = SHA256(nonce + timestamp + apiKey + params)."""
+    concatenate key+value with no spaces; digest = SHA256(nonce + timestamp + apiKey + params).
+    Note: the private-channel login itself follows websocket/prepare (see ws_login_args) — this helper signs an
+    arbitrary params dict for request kinds that carry signed params, it is not part of the login flow."""
     p = {k: v for k, v in params.items() if k != "sign"}
     joined = "".join(f"{k}{to_query_value(p[k])}" for k in sorted(p)).replace(" ", "")
     digest = sha256_hex(str(p["nonce"]) + str(p["timestamp"]) + str(p["apiKey"]) + joined)

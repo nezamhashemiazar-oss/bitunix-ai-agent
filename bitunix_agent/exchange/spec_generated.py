@@ -95,7 +95,9 @@ SPEC = {'cancel_tpsl_order': {'key': 'cancel_tpsl_order',
                                           {'name': 'total', 'type': 'int', 'description': 'total'}],
                              'rules': [{'rule': 'max', 'field': 'limit', 'value': 100}],
                              'notes': ['The official response example is copy-pasted from positions; the response table (orderList/total) '
-                                       'is authoritative.']},
+                                       'is authoritative.',
+                                       'side and positionMode are int32 per the official table; their numeric codes are not documented — '
+                                       'omit them unless you know the live codes.']},
  'get_pending_tpsl_orders': {'key': 'get_pending_tpsl_orders',
                              'title': 'tp_sl__get_pending_tp_sl_order',
                              'method': 'GET',

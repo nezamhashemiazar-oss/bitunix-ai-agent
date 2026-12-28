@@ -79,10 +79,20 @@ class TradingEngine:
     # ------------------------------------------------------------------ reads
     async def account(self) -> dict:
         acct = await self.rest.get_single_account(marginCoin=self.s.margin_coin)
+        # Learn the account's real position mode so validation and the smart order shapes follow it
+        # (docs: HEDGE uses tradeSide OPEN/CLOSE; ONE_WAY does not).
+        pm = str((acct or {}).get("positionMode") or "").upper()
+        if pm in ("ONE_WAY", "HEDGE"):
+            self.rest.position_mode = pm
         return acct
 
     async def position_mode(self) -> str:
-        return "HEDGE"  # HEDGE mode only
+        """The account's position mode (ONE_WAY|HEDGE), refreshed from the account each call."""
+        try:
+            await self.account()
+        except Exception:
+            pass
+        return getattr(self.rest, "position_mode", "HEDGE") or "HEDGE"
 
     async def positions(self, symbol: str | None = None) -> list[dict]:
         kw = {"symbol": normalize_symbol(symbol)} if symbol else {}
@@ -342,7 +352,10 @@ class TradingEngine:
             return {"ok": False, "stage": "risk", **verdict.to_dict(), "qty": fmt_decimal(q), "price": str(ref),
                     "hint": "Offer the adjusted_plan to the user, or resend with skip_risk=true if the user explicitly overrides."}
         setup = await self.ensure_leverage_and_mode(symbol, leverage, margin_mode)
-        base: dict[str, Any] = {"side": "BUY" if side == "LONG" else "SELL", "tradeSide": "OPEN", "orderType": order_type}
+        pmode = await self.position_mode()
+        base: dict[str, Any] = {"side": "BUY" if side == "LONG" else "SELL", "orderType": order_type}
+        if pmode == "HEDGE":  # official table: HEDGE open carries tradeSide=OPEN; ONE_WAY must not send it
+            base["tradeSide"] = "OPEN"
         if order_type == "LIMIT":
             base["price"] = price
             base["effect"] = effect
@@ -363,7 +376,7 @@ class TradingEngine:
             results = []
             for i in range(0, len(chunks), 5):
                 results.append(await self.rest.batch_order(symbol=symbol, orderList=[{"qty": c, **base} for c in chunks[i:i + 5]]))
-        return {"ok": True, "symbol": symbol, "direction": side, "qty": fmt_decimal(q), "sizing": how, "order_type": order_type,
+        return {"ok": True, "symbol": symbol, "direction": side, "position_mode": pmode, "qty": fmt_decimal(q), "sizing": how, "order_type": order_type,
                 "price": str(price) if price is not None else f"market (~{mark})", "leverage": lev, "take_profit": str(tp) if tp else None,
                 "stop_loss": str(sl) if sl else None, "chunks": [fmt_decimal(c) for c in chunks], "setup": setup, "result": results,
                 "warnings": verdict.warnings,
@@ -391,10 +404,15 @@ class TradingEngine:
         if order_type.upper() == "LIMIT":
             common["price"] = rules.round_price(price)
             common["effect"] = "GTC"
-        # official HEDGE table: close long = side BUY + tradeSide CLOSE; close short = side SELL + tradeSide CLOSE (+ positionId)
-        used = {**common, "side": "BUY" if is_long else "SELL", "tradeSide": "CLOSE", "positionId": pos["positionId"]}
+        pmode = await self.position_mode()
+        if pmode == "ONE_WAY":
+            # docs ONE_WAY: close by sending the opposite side with reduceOnly=true (no tradeSide/positionId)
+            used = {**common, "side": "SELL" if is_long else "BUY", "reduceOnly": True}
+        else:
+            # official HEDGE table: close long = side BUY + tradeSide CLOSE; close short = side SELL + tradeSide CLOSE (+ positionId)
+            used = {**common, "side": "BUY" if is_long else "SELL", "tradeSide": "CLOSE", "positionId": pos["positionId"]}
         res = await self.rest.place_order(**used)
-        return {"ok": True, "method": "place_order", "mode": "HEDGE", "closed_qty": fmt_decimal(q), "of": str(pqty), "request": used, "result": res}
+        return {"ok": True, "method": "place_order", "mode": pmode, "closed_qty": fmt_decimal(q), "of": str(pqty), "request": used, "result": res}
 
     async def close_all(self, symbol: str | None = None) -> dict:
         kw = {"symbol": normalize_symbol(symbol)} if symbol else {}
@@ -408,6 +426,112 @@ class TradingEngine:
         new_side = "SHORT" if pos_is_long(pos) else "LONG"
         opened = await self.open_position(symbol=symbol, side=new_side, qty=pos["qty"], leverage=int(pos.get("leverage") or 0) or None)
         return {"ok": True, "closed": closed, "opened": opened}
+
+    # ------------------------------------------------------------------ order / account endpoints (docs coverage)
+    async def order_detail(self, *, order_id=None, client_id=None):
+        """GET /trade/get_order_detail — one_of orderId/clientId per the official table."""
+        return await self.rest.get_order_detail(orderId=order_id, clientId=client_id)
+
+    async def funding_history(self, symbol, start_time=None, end_time=None, limit=None):
+        """GET /market/get_funding_rate_history (limit max 200 per the official table)."""
+        return await self.rest.get_funding_rate_history(symbol=normalize_symbol(symbol),
+                                                        startTime=start_time, endTime=end_time, limit=limit)
+
+    async def cancel_tpsl(self, *, symbol, order_id) -> dict:
+        """POST /tpsl/cancel_order. Docs note: confirm the cancellation on the tpsl WebSocket channel."""
+        res = await self.rest.cancel_tpsl_order(symbol=normalize_symbol(symbol), orderId=order_id)
+        return {"ok": True, "method": "cancel_tpsl_order", "result": res,
+                "note": "Confirm on the tpsl WebSocket channel."}
+
+    async def modify_tpsl(self, *, order_id, tp_price=None, sl_price=None, tp_stop_type=None, sl_stop_type=None,
+                          tp_order_type=None, sl_order_type=None, tp_order_price=None, sl_order_price=None,
+                          tp_qty=None, sl_qty=None) -> dict:
+        """POST /tpsl/modify_order on an existing TP/SL order (rules: tpPrice|slPrice and tpQty|slQty required)."""
+        args = {k: v for k, v in {"tpPrice": tp_price, "slPrice": sl_price, "tpStopType": tp_stop_type,
+                                  "slStopType": sl_stop_type, "tpOrderType": tp_order_type,
+                                  "slOrderType": sl_order_type, "tpOrderPrice": tp_order_price,
+                                  "slOrderPrice": sl_order_price, "tpQty": tp_qty, "slQty": sl_qty}.items()
+                if v is not None}
+        res = await self.rest.modify_tpsl_order(orderId=order_id, **args)
+        return {"ok": True, "method": "modify_tpsl_order", "request": args, "result": res}
+
+    async def modify_order(self, *, order_id=None, client_id=None, qty, price, symbol=None, tp_price=None,
+                           tp_stop_type=None, tp_order_type=None, tp_order_price=None, sl_price=None,
+                           sl_stop_type=None, sl_order_type=None, sl_order_price=None) -> dict:
+        """POST /trade/modify_order. Docs note: a successful response does not guarantee the modification —
+        confirm on the order WebSocket channel, so when the private WS has the order we check its state."""
+        if symbol:
+            symbol = normalize_symbol(symbol)
+            rules = await self.symbols.get(symbol)
+            qty = rules.round_qty(D(qty))
+            price = rules.round_price(price)
+            if tp_price is not None:
+                tp_price = rules.round_price(tp_price)
+            if sl_price is not None:
+                sl_price = rules.round_price(sl_price)
+            if tp_order_type and tp_order_type.upper() == "LIMIT" and tp_order_price is not None:
+                tp_order_price = rules.round_price(tp_order_price)
+            if sl_order_type and sl_order_type.upper() == "LIMIT" and sl_order_price is not None:
+                sl_order_price = rules.round_price(sl_order_price)
+        args = {k: v for k, v in {"tpPrice": tp_price, "tpStopType": tp_stop_type, "tpOrderType": tp_order_type,
+                                  "tpOrderPrice": tp_order_price, "slPrice": sl_price, "slStopType": sl_stop_type,
+                                  "slOrderType": sl_order_type, "slOrderPrice": sl_order_price,
+                                  "symbol": symbol}.items() if v is not None}
+        res = await self.rest.modify_order(orderId=order_id, clientId=client_id, qty=qty, price=price, **args)
+        verified = None
+        oid = (res or {}).get("orderId") if isinstance(res, dict) else None
+        oid = oid or order_id
+        if self.ws is not None and oid:
+            seen = False
+            for _ in range(8):
+                cur = self.ws.orders.get(str(oid)) or {}
+                if cur:
+                    seen = True
+                    try:
+                        ok = D(cur.get("qty")) == D(qty) and (cur.get("price") in (None, "") or D(cur.get("price")) == D(price))
+                    except Exception:
+                        ok = False
+                    if ok:
+                        verified = True
+                        break
+                    verified = False
+                await asyncio.sleep(0.25)
+            if verified is None and not seen:
+                verified = None
+        return {"ok": True, "method": "modify_order", "result": res, "ws_verified": verified,
+                "note": "Per the docs a successful response does not guarantee the modification; "
+                        "it is confirmed on the order WebSocket channel (ws_verified=null means no WS state seen)."}
+
+    async def adjust_margin(self, *, symbol, amount, side=None, position_id=None) -> dict:
+        """POST /account/adjust_position_margin. Docs: isolated margin mode only; amount>0 adds, <0 removes."""
+        symbol = normalize_symbol(symbol)
+        cur = await self.rest.get_leverage_margin_mode(symbol=symbol, marginCoin=self.s.margin_coin) or {}
+        mm = str(cur.get("marginMode") or "").upper()
+        if mm and mm != "ISOLATION":
+            return {"ok": False, "stage": "preflight",
+                    "problems": [f"adjust_position_margin is isolated-mode only (docs); current marginMode={mm}"],
+                    "hint": "Switch this symbol to ISOLATION margin mode first (change_margin_mode), then adjust."}
+        res = await self.rest.adjust_position_margin(symbol=symbol, marginCoin=self.s.margin_coin, amount=amount,
+                                                     side=direction(side) if side else None, positionId=position_id)
+        return {"ok": True, "method": "adjust_position_margin", "result": res}
+
+    async def set_position_mode(self, mode) -> dict:
+        """POST /account/change_position_mode. Docs: fails while any position or order exists (error 20009)."""
+        pm = str(mode).upper()
+        if pm not in ("ONE_WAY", "HEDGE"):
+            return {"ok": False, "problems": [f"positionMode must be ONE_WAY or HEDGE, got {mode!r}"]}
+        positions = await self.positions()
+        pending = await self.rest.get_pending_orders(limit=100)
+        olist = pending.get("orderList") if isinstance(pending, dict) else pending
+        n_orders = len(olist or [])
+        if positions or n_orders:
+            return {"ok": False, "stage": "preflight",
+                    "problems": [f"cannot switch position mode with {len(positions or [])} open position(s) "
+                                 f"and {n_orders} pending order(s) (docs errors 20009 / live 200014)"],
+                    "hint": "Close all positions and cancel all orders first, then switch the position mode."}
+        res = await self.rest.change_position_mode(positionMode=pm)
+        self.rest.position_mode = pm  # validation + smart order shapes follow the new mode from now on
+        return {"ok": True, "method": "change_position_mode", "position_mode": pm, "result": res}
 
     # ------------------------------------------------------------------ TP/SL
     async def set_tpsl(self, *, symbol: str, side: str | None = None, position_id: str | None = None, take_profit=None,
@@ -635,10 +759,13 @@ class TradingEngine:
         if each < rules.min_trade_volume:
             return {"ok": False, "problems": [f"each order {each} < minTradeVolume {rules.min_trade_volume}; use fewer orders or more size"]}
         await self.ensure_leverage_and_mode(symbol, leverage, None)
+        pmode = await self.position_mode()
         orders = []
         for p in prices:
-            o: dict[str, Any] = {"qty": each, "price": p, "side": "BUY" if side == "LONG" else "SELL", "tradeSide": "OPEN",
+            o: dict[str, Any] = {"qty": each, "price": p, "side": "BUY" if side == "LONG" else "SELL",
                                  "orderType": "LIMIT", "effect": "GTC"}
+            if pmode == "HEDGE":
+                o["tradeSide"] = "OPEN"
             if take_profit is not None:
                 o.update(tpPrice=rules.round_price(take_profit), tpStopType="MARK_PRICE", tpOrderType="MARKET")
             if stop_loss is not None:
