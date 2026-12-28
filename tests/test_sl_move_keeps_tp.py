@@ -51,3 +51,15 @@ async def test_sl_only_without_existing_tp_sends_no_tp():
     fx.tpsl = [{"id": "t1", "positionId": "p1", "symbol": "BTCUSDT", "slPrice": "57000"}]
     await eng.set_tpsl(symbol="BTCUSDT", stop_loss=58000)
     assert "tpPrice" not in modifies(fx)[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tp_qty", ["0", "0.1", 0])
+async def test_tp_kept_when_bitunix_reports_tp_qty_zero_or_full(tp_qty):
+    fx, eng = make()
+    fx.tpsl = [{"id": "t1", "positionId": "p1", "symbol": "BTCUSDT", "tpPrice": "65000", "tpQty": tp_qty,
+                "slPrice": "57000", "slQty": tp_qty}]
+    r = await eng.move_stop_to_breakeven("BTCUSDT")
+    assert r["ok"], r
+    b = modifies(fx)[-1]
+    assert b["tpPrice"] == "65000"

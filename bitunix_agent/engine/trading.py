@@ -434,8 +434,9 @@ class TradingEngine:
         partial = qty is not None or (percent is not None and float(percent) < 100) or \
             tp_order_type.upper() == "LIMIT" or sl_order_type.upper() == "LIMIT"
         if not partial:
+            pos_qty = pos.get("qty")
             existing = [o for o in (await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or [])
-                        if not o.get("tpQty") and not o.get("slQty")]
+                        if self._is_whole_tpsl(o, pos_qty)]
             args = {"symbol": symbol, "positionId": pid}
             if tp is not None:
                 args.update(tpPrice=tp, tpStopType=tp_stop_type)
@@ -445,7 +446,7 @@ class TradingEngine:
                 if existing:
                     # Bitunix drops the side we leave out of a modify: moving only the SL (breakeven, trailing)
                     # used to delete the TP. Always resend the side that is not changing.
-                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing))
+                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing, pos_qty))
                     return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
                 res = await self.rest.place_position_tpsl_order(**args)
                 return {"ok": True, "method": "place_position_tpsl_order", "result": res}
@@ -455,7 +456,7 @@ class TradingEngine:
                         existing = await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or []
                     except Exception:
                         existing = []
-                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing))
+                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing, pos_qty))
                     return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
                 raise
         q = D(qty) if qty is not None else D(pos["qty"]) * D(percent if percent is not None else 100) / 100
@@ -473,14 +474,37 @@ class TradingEngine:
         return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res}
 
     @staticmethod
-    def _keep_other_side(args: dict, existing: list) -> dict:
+    def _qty_zero(v) -> bool:
+        try:
+            return v in (None, "") or D(str(v)) == 0
+        except Exception:
+            return False
+
+    @classmethod
+    def _is_whole_tpsl(cls, o: dict, pos_qty=None) -> bool:
+        """A position-level TP/SL order. Bitunix often returns tpQty/slQty as "0" or as the full position size
+        (not empty), which used to be read as a partial order, so the TP was not carried over and got wiped."""
+        for k in ("tpQty", "slQty"):
+            v = o.get(k)
+            if cls._qty_zero(v):
+                continue
+            try:
+                if pos_qty is not None and D(str(v)) >= D(str(pos_qty)):
+                    continue
+            except Exception:
+                pass
+            return False
+        return True
+
+    @classmethod
+    def _keep_other_side(cls, args: dict, existing: list, pos_qty=None) -> dict:
         """Copy the TP (or SL) of the position-level TP/SL order into a modify that only changes the other side.
-        Only whole-position orders (no tpQty/slQty) are read, so a partial TP ladder is never merged in."""
+        Only whole-position orders are read, so a partial TP ladder is never merged in."""
         out = dict(args)
-        whole = [o for o in existing or [] if not o.get("tpQty") and not o.get("slQty")]
+        whole = [o for o in existing or [] if cls._is_whole_tpsl(o, pos_qty)]
         def val(o, k):
             v = o.get(k)
-            return None if v in (None, "", "0", 0) else v
+            return None if cls._qty_zero(v) else v
         for o in whole:
             if "tpPrice" not in out and val(o, "tpPrice") is not None:
                 out["tpPrice"] = val(o, "tpPrice")
